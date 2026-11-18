@@ -112,13 +112,17 @@ export function normalizeTicker(raw: unknown): TickerDto {
   };
 }
 
+export type CandleRaw =
+  | CandleDto
+  | [number | string, number | string, number | string, number | string, number | string, (number | string)?];
+
 export interface CandleDto {
-  t: number;
-  o: string;
-  h: string;
-  l: string;
-  c: string;
-  v: string;
+  t?: number;
+  o?: string | number;
+  h?: string | number;
+  l?: string | number;
+  c?: string | number;
+  v?: string | number;
   x?: boolean;
 }
 
@@ -392,7 +396,7 @@ class ApiClient {
       return { tickers: [] };
     },
     getKlines: (market: string, interval = '15m', limit = 500) =>
-      this.request<{ market: string; interval: string; candles: CandleDto[] }>(
+      this.request<{ market: string; interval: string; candles: CandleRaw[] }>(
         `/api/v1/klines?market=${market}&interval=${interval}&limit=${limit}`
       ),
   };
