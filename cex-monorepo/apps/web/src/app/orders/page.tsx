@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState, useMemo } from 'react';
 import { Navbar } from '../../components/Navbar';
+import { Footer } from '../../components/Footer';
 import { AuthGuard } from '../../components/auth/AuthGuard';
 import { Button } from '../../components/ui/Button';
 import { api, type OrderDto, type TradeDto } from '../../lib/api';
@@ -539,6 +540,8 @@ export default function OrdersPage() {
             </div>
           )}
         </main>
+
+        <Footer />
       </div>
     </AuthGuard>
   );

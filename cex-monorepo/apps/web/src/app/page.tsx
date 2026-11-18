@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { Navbar } from '../components/Navbar';
-import { BrandLogo } from '../components/BrandLogo';
+import { Footer } from '../components/Footer';
 import { Button } from '../components/ui/Button';
 import { api, type TickerDto } from '../lib/api';
 import { formatPrice } from '../lib/format';
@@ -286,18 +286,8 @@ export default function MarketsLandingPage() {
         </div>
       </section>
 
-      {/* Footer */}
-      <footer className="border-t border-line py-8 bg-surface2/20">
-        <div className="max-w-7xl mx-auto px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-muted">
-          <BrandLogo size="sm" />
-          <div className="flex items-center gap-6">
-            <span>Deterministic spot exchange</span>
-            <span>$10^8$ Scaled BigInt arithmetic</span>
-            <span>Simulated test balances</span>
-          </div>
-          <span>&copy; {new Date().getFullYear()} Kairos CEX</span>
-        </div>
-      </footer>
+      {/* Standard Minimal Footer */}
+      <Footer />
     </div>
   );
 }

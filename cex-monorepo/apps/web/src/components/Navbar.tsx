@@ -4,10 +4,9 @@ import React, { useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { BrandLogo } from './BrandLogo';
-import { ThemeSelector } from './ThemeSelector';
 import { Button } from './ui/Button';
 import { useAuth } from '../stores/useAuth';
-import { Menu, X, Shield, User } from 'lucide-react';
+import { Menu, X, Settings, User } from 'lucide-react';
 
 interface NavbarProps {
   fluid?: boolean;
@@ -43,6 +42,8 @@ export function Navbar({ fluid = false }: NavbarProps) {
     return pathname === item.href;
   };
 
+  const userInitial = user?.email ? user.email.charAt(0).toUpperCase() : 'U';
+
   return (
     <header className="sticky top-0 z-40 w-full border-b border-line bg-bg/95 backdrop-blur-md select-none transition-colors">
       <div
@@ -77,32 +78,42 @@ export function Navbar({ fluid = false }: NavbarProps) {
           </nav>
         </div>
 
-        {/* Right: Theme Selector + Auth Actions */}
-        <div className="hidden md:flex items-center gap-4">
-          <ThemeSelector />
+        {/* Right: Settings Icon + Profile / Auth Actions */}
+        <div className="hidden md:flex items-center gap-3">
+          {/* Settings Icon Button */}
+          <Link
+            href="/settings"
+            title="Settings & Appearance"
+            aria-label="Settings"
+            className={`p-2 rounded-lg border transition-colors ${
+              pathname === '/settings'
+                ? 'bg-accent/15 border-accent/40 text-accent shadow-xs'
+                : 'bg-surface border-line text-muted hover:text-text hover:bg-surface2'
+            }`}
+          >
+            <Settings className="w-4 h-4" />
+          </Link>
 
           {isAuthenticated ? (
-            <div className="flex items-center gap-3">
-              <div className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-surface border border-line text-xs font-mono text-text2">
-                <User className="w-3.5 h-3.5 text-muted" />
-                <span className="max-w-[150px] truncate">{user?.email}</span>
-                {user?.role === 'ADMIN' && (
-                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[10px] font-sans font-bold bg-accent/15 text-accent border border-accent/30">
-                    <Shield className="w-2.5 h-2.5" />
-                    ADMIN
-                  </span>
-                )}
+            /* Profile Icon Button */
+            <Link
+              href="/profile"
+              title="Account Profile"
+              aria-label="Profile"
+              className={`flex items-center gap-2 p-1.5 px-2.5 rounded-lg border transition-colors ${
+                pathname === '/profile'
+                  ? 'bg-accent/15 border-accent/40 text-accent font-semibold shadow-xs'
+                  : 'bg-surface border-line text-muted hover:text-text hover:bg-surface2'
+              }`}
+            >
+              <div className="w-5 h-5 rounded-full bg-accent/20 border border-accent/30 text-accent text-xs font-bold flex items-center justify-center shrink-0">
+                {userInitial}
               </div>
-
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => signout()}
-                className="h-8 text-xs font-medium"
-              >
-                Sign out
-              </Button>
-            </div>
+              <User className="w-3.5 h-3.5" />
+              {user?.role === 'ADMIN' && (
+                <span className="w-1.5 h-1.5 rounded-full bg-accent" title="Admin account" />
+              )}
+            </Link>
           ) : (
             <div className="flex items-center gap-2">
               <Link href="/signin">
@@ -120,8 +131,27 @@ export function Navbar({ fluid = false }: NavbarProps) {
         </div>
 
         {/* Mobile menu trigger */}
-        <div className="flex md:hidden items-center gap-3">
-          <ThemeSelector />
+        <div className="flex md:hidden items-center gap-2">
+          <Link
+            href="/settings"
+            title="Settings"
+            aria-label="Settings"
+            className="p-1.5 rounded-lg border border-line text-muted hover:text-text transition-colors"
+          >
+            <Settings className="w-4 h-4" />
+          </Link>
+
+          {isAuthenticated && (
+            <Link
+              href="/profile"
+              title="Profile"
+              aria-label="Profile"
+              className="p-1.5 rounded-lg border border-line text-muted hover:text-text transition-colors"
+            >
+              <User className="w-4 h-4" />
+            </Link>
+          )}
+
           <button
             type="button"
             onClick={() => setMobileMenuOpen((prev) => !prev)}
@@ -154,6 +184,34 @@ export function Navbar({ fluid = false }: NavbarProps) {
                 </Link>
               );
             })}
+
+            <Link
+              href="/settings"
+              onClick={() => setMobileMenuOpen(false)}
+              className={`flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
+                pathname === '/settings'
+                  ? 'bg-accent/10 text-accent font-semibold'
+                  : 'text-muted hover:text-text hover:bg-surface2/60'
+              }`}
+            >
+              <Settings className="w-4 h-4" />
+              Settings
+            </Link>
+
+            {isAuthenticated && (
+              <Link
+                href="/profile"
+                onClick={() => setMobileMenuOpen(false)}
+                className={`flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
+                  pathname === '/profile'
+                    ? 'bg-accent/10 text-accent font-semibold'
+                    : 'text-muted hover:text-text hover:bg-surface2/60'
+                }`}
+              >
+                <User className="w-4 h-4" />
+                Profile
+              </Link>
+            )}
           </nav>
 
           <div className="pt-3 border-t border-line/60 flex flex-col gap-2">
@@ -169,7 +227,7 @@ export function Navbar({ fluid = false }: NavbarProps) {
                     signout();
                     setMobileMenuOpen(false);
                   }}
-                  className="w-full text-xs"
+                  className="w-full text-xs text-down hover:bg-down-soft/30"
                 >
                   Sign out
                 </Button>

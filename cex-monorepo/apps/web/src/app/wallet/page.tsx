@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState, useMemo } from 'react';
 import { Navbar } from '../../components/Navbar';
+import { Footer } from '../../components/Footer';
 import { AuthGuard } from '../../components/auth/AuthGuard';
 import { Button } from '../../components/ui/Button';
 import { Modal } from '../../components/ui/Modal';
@@ -585,6 +586,8 @@ export default function WalletPage() {
             </div>
           </form>
         </Modal>
+
+        <Footer />
       </div>
     </AuthGuard>
   );

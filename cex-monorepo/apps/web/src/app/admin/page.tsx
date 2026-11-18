@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { Navbar } from '../../components/Navbar';
+import { Footer } from '../../components/Footer';
 import { AuthGuard } from '../../components/auth/AuthGuard';
 import { Button } from '../../components/ui/Button';
 import { Modal } from '../../components/ui/Modal';
@@ -555,6 +556,8 @@ export default function AdminPage() {
             </div>
           </form>
         </Modal>
+
+        <Footer />
       </div>
     </AuthGuard>
   );
