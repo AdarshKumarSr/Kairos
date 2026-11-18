@@ -3,8 +3,6 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import {
   createChart,
-  CandlestickSeries,
-  HistogramSeries,
   type IChartApi,
   type ISeriesApi,
   ColorType,
@@ -101,22 +99,32 @@ export function PriceChart({ market }: PriceChartProps) {
       height: 420,
     });
 
-    const candleSeries = chart.addSeries(CandlestickSeries, {
+    const candleOptions = {
       upColor,
       downColor,
       borderUpColor: upColor,
       borderDownColor: downColor,
       wickUpColor: upColor,
       wickDownColor: downColor,
-    });
+    };
 
-    const volumeSeries = chart.addSeries(HistogramSeries, {
+    const candleSeries: ISeriesApi<'Candlestick'> =
+      typeof (chart as unknown as Record<string, unknown>).addCandlestickSeries === 'function'
+        ? (chart as unknown as { addCandlestickSeries: (opt: unknown) => ISeriesApi<'Candlestick'> }).addCandlestickSeries(candleOptions)
+        : (chart as unknown as { addSeries: (name: unknown, opt: unknown) => ISeriesApi<'Candlestick'> }).addSeries('Candlestick', candleOptions);
+
+    const volumeOptions = {
       color: '#6366F1',
       priceFormat: {
-        type: 'volume',
+        type: 'volume' as const,
       },
       priceScaleId: '', // overlay
-    });
+    };
+
+    const volumeSeries: ISeriesApi<'Histogram'> =
+      typeof (chart as unknown as Record<string, unknown>).addHistogramSeries === 'function'
+        ? (chart as unknown as { addHistogramSeries: (opt: unknown) => ISeriesApi<'Histogram'> }).addHistogramSeries(volumeOptions)
+        : (chart as unknown as { addSeries: (name: unknown, opt: unknown) => ISeriesApi<'Histogram'> }).addSeries('Histogram', volumeOptions);
 
     volumeSeries.priceScale().applyOptions({
       scaleMargins: {
