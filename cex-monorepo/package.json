@@ -9,7 +9,9 @@
   ],
   "scripts": {
     "build": "npm run build --workspaces --if-present",
-    "dev": "tsx watch --env-file=.env apps/api-gateway/src/index.ts",
+    "dev": "npm run dev:all",
+    "dev:all": "concurrently -k -p \"[{name}]\" -n \"ENGINE,API,WS,MARKET,DB-WORKER,WEB\" -c \"cyan,green,yellow,magenta,blue,red\" \"npm run dev:engine\" \"npm run dev:api\" \"npm run dev:ws\" \"npm run dev:market\" \"npm run dev:dbw\" \"npm run dev:web\"",
+    "start:all": "docker compose up -d && npm run dev:all",
     "dev:api": "npm --workspace=@cex/api-gateway run dev",
     "dev:engine": "npm --workspace=@cex/engine run dev",
     "dev:ws": "npm --workspace=@cex/ws-server run dev",
@@ -30,6 +32,7 @@
     "@typescript-eslint/parser": "^7.18.0",
     "@vitest/coverage-v8": "^2.1.9",
     "chai": "^5.2.0",
+    "concurrently": "^10.0.7",
     "eslint": "^8.57.1",
     "fast-check": "^3.23.2",
     "prettier": "^3.3.3",
