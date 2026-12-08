@@ -532,3 +532,17 @@ describe('Phase 13: WebSocket Server', () => {
     });
   });
 });
+
+describe('WsServer Configuration Validation', () => {
+  it('throws an error when jwtSecret and JWT_ACCESS_SECRET are missing', () => {
+    const prevSecret = process.env.JWT_ACCESS_SECRET;
+    delete process.env.JWT_ACCESS_SECRET;
+    try {
+      expect(() => new WsServer({ port: 0 })).toThrow('JWT_ACCESS_SECRET is required');
+    } finally {
+      if (prevSecret !== undefined) {
+        process.env.JWT_ACCESS_SECRET = prevSecret;
+      }
+    }
+  });
+});

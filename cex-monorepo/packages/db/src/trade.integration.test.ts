@@ -15,27 +15,40 @@ describe('@cex/db trade constraints', () => {
     await prisma.$disconnect();
   });
 
-  it('rejects duplicate engine sequence and creation timestamp pairs', async () => {
-    const trade = {
-      id: 'phase-02-trade-unique-a',
+  it('allows multiple fills with the same engineSeq and createdAt while rejecting duplicate (id, createdAt)', async () => {
+    const baseTrade = {
+      id: 'phase-02-trade-fill-0',
       createdAt,
       engineSeq,
       market: 'SOL_USDT',
       price: 10_000_000n,
       quantity: 100_000_000n,
-      makerOrderId: 'phase-02-maker',
+      makerOrderId: 'phase-02-maker-1',
       takerOrderId: 'phase-02-taker',
-      makerUserId: 'phase-02-maker-user',
+      makerUserId: 'phase-02-maker-user-1',
       takerUserId: 'phase-02-taker-user',
       takerSide: 'BUY' as const,
       makerFee: 0n,
       takerFee: 0n,
     };
 
-    await prisma.trade.create({ data: trade });
+    await prisma.trade.create({ data: baseTrade });
 
+    // Second fill in the same multi-fill sweep shares engineSeq & createdAt, differs by id
     await expect(
-      prisma.trade.create({ data: { ...trade, id: 'phase-02-trade-unique-b' } }),
+      prisma.trade.create({
+        data: {
+          ...baseTrade,
+          id: 'phase-02-trade-fill-1',
+          makerOrderId: 'phase-02-maker-2',
+          makerUserId: 'phase-02-maker-user-2',
+        },
+      }),
+    ).resolves.toMatchObject({ id: 'phase-02-trade-fill-1', engineSeq });
+
+    // Duplicate (id, createdAt) is still rejected
+    await expect(
+      prisma.trade.create({ data: baseTrade }),
     ).rejects.toMatchObject({ code: 'P2002' } satisfies Partial<Prisma.PrismaClientKnownRequestError>);
   });
 });

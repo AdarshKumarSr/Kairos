@@ -21,12 +21,26 @@ export function matchOrder(
 
   // Track touched price levels to emit DEPTH_DELTA
   const touchedLevels = new Map<string, { side: Side; price: bigint }>();
-  // Track touched user/asset pairs to emit BALANCE_UPDATED
+  // Track touched user/asset pairs and pre-match totals to emit accurate BALANCE_UPDATED deltas
   const touchedBalances = new Set<string>();
+  const tradeTouched = new Set<string>();
+  const preTotals = new Map<string, bigint>();
+  const feeDeltas = new Map<string, bigint>();
 
-  const markBalanceTouched = (userId: string, asset: string) => {
-    touchedBalances.add(`${userId}:${asset}`);
+  const markBalanceTouched = (userId: string, asset: string, isTrade = false) => {
+    const key = `${userId}:${asset}`;
+    if (!preTotals.has(key)) {
+      const bal = state.balanceManager.get(userId, asset);
+      preTotals.set(key, bal.available + bal.locked);
+    }
+    touchedBalances.add(key);
+    if (isTrade) {
+      tradeTouched.add(key);
+    }
   };
+
+  // Record initial locked-asset touch so resting/unlocked orders also emit an auditable BALANCE_UPDATED (delta = 0)
+  markBalanceTouched(order.userId, order.lockAsset, false);
 
   // 1. Post-only check
   if (order.postOnly) {
@@ -68,7 +82,9 @@ export function matchOrder(
               asset,
               available: bal.available.toString(),
               locked: bal.locked.toString(),
+              delta: '0',
               reason: 'ORDER_REJECTED',
+              refId: order.orderId,
             },
           });
         }
@@ -225,6 +241,12 @@ export function matchOrder(
     const buyerUserId = isBuy ? order.userId : maker.userId;
     const sellerUserId = isBuy ? maker.userId : order.userId;
 
+    // Capture pre-trade totals before settlement mutates balances
+    markBalanceTouched(buyerUserId, order.market.config.baseAsset, true);
+    markBalanceTouched(buyerUserId, order.market.config.quoteAsset, true);
+    markBalanceTouched(sellerUserId, order.market.config.baseAsset, true);
+    markBalanceTouched(sellerUserId, order.market.config.quoteAsset, true);
+
     const settleResult = state.balanceManager.settleTrade({
       buyerUserId,
       sellerUserId,
@@ -236,10 +258,18 @@ export function matchOrder(
       buyerLockToConsume,
     });
 
-    markBalanceTouched(buyerUserId, order.market.config.baseAsset);
-    markBalanceTouched(buyerUserId, order.market.config.quoteAsset);
-    markBalanceTouched(sellerUserId, order.market.config.baseAsset);
-    markBalanceTouched(sellerUserId, order.market.config.quoteAsset);
+    if (settleResult.buyerFee > 0n) {
+      feeDeltas.set(
+        order.market.config.baseAsset,
+        (feeDeltas.get(order.market.config.baseAsset) ?? 0n) + settleResult.buyerFee
+      );
+    }
+    if (settleResult.sellerFee > 0n) {
+      feeDeltas.set(
+        order.market.config.quoteAsset,
+        (feeDeltas.get(order.market.config.quoteAsset) ?? 0n) + settleResult.sellerFee
+      );
+    }
 
     const takerFee = isBuy ? settleResult.buyerFee : settleResult.sellerFee;
     const makerFee = isBuy ? settleResult.sellerFee : settleResult.buyerFee;
@@ -437,6 +467,14 @@ export function matchOrder(
   for (const key of touchedBalances) {
     const [uId, asset] = key.split(':') as [string, string];
     const bal = state.balanceManager.get(uId, asset);
+    const preTotal = preTotals.get(key) ?? (bal.available + bal.locked);
+    const delta = bal.available + bal.locked - preTotal;
+    const reason = tradeTouched.has(key)
+      ? 'TRADE'
+      : stpTriggered || order.ioc || order.type === OrderType.MARKET
+        ? 'UNLOCK'
+        : 'LOCK';
+
     events.push({
       engineSeq: ctx.engineSeq.toString(),
       commandId,
@@ -447,7 +485,28 @@ export function matchOrder(
         asset,
         available: bal.available.toString(),
         locked: bal.locked.toString(),
-        reason: 'TRADE',
+        delta: delta.toString(),
+        reason,
+        refId: order.orderId,
+      },
+    });
+  }
+
+  for (const [asset, feeDelta] of feeDeltas) {
+    if (feeDelta <= 0n) continue;
+    events.push({
+      engineSeq: ctx.engineSeq.toString(),
+      commandId,
+      type: 'BALANCE_UPDATED',
+      ts: ctx.now,
+      data: {
+        userId: '__fee__',
+        asset,
+        available: state.balanceManager.getFee(asset).toString(),
+        locked: '0',
+        delta: feeDelta.toString(),
+        reason: 'FEE',
+        refId: order.orderId,
       },
     });
   }

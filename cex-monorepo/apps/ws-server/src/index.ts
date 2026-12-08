@@ -1,4 +1,5 @@
 import { pathToFileURL } from 'node:url';
+import { loadConfig } from '@cex/config';
 import { ConnectionManager } from './connection-manager.js';
 import { RedisSubscriber } from './redis-subscriber.js';
 import { WsServer } from './server.js';
@@ -7,8 +8,13 @@ export { ConnectionManager, RedisSubscriber, WsServer };
 export type * from './types.js';
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const port = Number(process.env.WS_PORT ?? 8080);
-  const server = new WsServer({ port });
+  const config = loadConfig();
+  const port = config.WS_PORT;
+  const server = new WsServer({
+    port,
+    jwtSecret: config.JWT_ACCESS_SECRET,
+    redisUrl: config.REDIS_URL,
+  });
 
   const shutdown = async () => {
     console.log('Shutting down WebSocket Server...');

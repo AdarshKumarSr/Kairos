@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { AppError } from '../errors/app-error.js';
 import { signInSchema, signUpSchema } from '../schemas/auth.js';
@@ -14,11 +15,14 @@ function setSessionCookies(app: FastifyInstance, reply: FastifyReply, refreshTok
 }
 
 function assertCsrf(cookie: string | undefined, header: string | undefined): void {
-  if (cookie && header && cookie === header) return;
-  if (!cookie && header) return;
-  if (cookie && !header) return; // Allow browser-managed credential requests
-  if (!cookie && !header) return; // In non-browser / dev contexts
-  throw new AppError('CSRF_INVALID', 401, 'Authentication required.');
+  if (!cookie || !header) {
+    throw new AppError('CSRF_INVALID', 403, 'Invalid CSRF token.');
+  }
+  const cookieBuf = Buffer.from(cookie, 'utf8');
+  const headerBuf = Buffer.from(header, 'utf8');
+  if (cookieBuf.length !== headerBuf.length || !timingSafeEqual(cookieBuf, headerBuf)) {
+    throw new AppError('CSRF_INVALID', 403, 'Invalid CSRF token.');
+  }
 }
 
 export async function authRoutes(app: FastifyInstance): Promise<void> {
@@ -61,7 +65,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/refresh', async (request, reply) => {
-    assertCsrf(request.cookies[REFRESH_COOKIE], request.headers['x-csrf-token'] as string | undefined);
+    assertCsrf(request.cookies[CSRF_COOKIE], request.headers['x-csrf-token'] as string | undefined);
     const refreshToken = request.cookies[REFRESH_COOKIE];
     if (!refreshToken) throw new AppError('INVALID_REFRESH_TOKEN', 401, 'Authentication required.');
     const session = await service.rotate(refreshToken);

@@ -881,4 +881,136 @@ describe('Matching Engine Core (Phase 6)', () => {
       expect(ordersPerSec).toBeGreaterThanOrEqual(100_000);
     });
   });
+
+  describe('CB-6: Balance Delta Accounting & Trade Conservation', () => {
+    it('emits exact (available + locked) deltas across DEPOSIT, PLACE_ORDER, TRADE+FEE, CANCEL_ORDER, and WITHDRAW_*', () => {
+      const state = Engine.createInitialState([SOL_USDT_CONFIG]);
+      let seq = 1n;
+
+      // 1. Deposits
+      const depAlice = Engine.process(
+        state,
+        {
+          commandId: 'cb6-dep-alice',
+          type: 'DEPOSIT',
+          userId: 'alice',
+          ts: 1000,
+          payload: { asset: 'SOL', amount: '1000000000', refId: 'dep-a' },
+        },
+        createContext(seq++)
+      );
+      expect(depAlice.events[0]?.data['delta']).toBe('1000000000');
+
+      const depBob = Engine.process(
+        state,
+        {
+          commandId: 'cb6-dep-bob',
+          type: 'DEPOSIT',
+          userId: 'bob',
+          ts: 1001,
+          payload: { asset: 'USDT', amount: '500000000000', refId: 'dep-b' },
+        },
+        createContext(seq++)
+      );
+      expect(depBob.events[0]?.data['delta']).toBe('500000000000');
+
+      // 2. Resting PLACE_ORDER (LOCK -> delta = 0)
+      const restSell = Engine.process(
+        state,
+        {
+          commandId: 'cb6-sell-rest',
+          type: 'PLACE_ORDER',
+          userId: 'alice',
+          ts: 1002,
+          payload: {
+            orderId: 'cb6-ord-sell',
+            market: 'SOL_USDT',
+            side: Side.SELL,
+            type: OrderType.LIMIT,
+            price: '14000000000', // 140 USDT
+            quantity: '200000000', // 2 SOL
+          },
+        },
+        createContext(seq++)
+      );
+      const restBalEv = restSell.events.find((e) => e.type === 'BALANCE_UPDATED');
+      expect(restBalEv).toBeDefined();
+      expect(restBalEv?.data['reason']).toBe('LOCK');
+      expect(restBalEv?.data['delta']).toBe('0');
+
+      // 3. Crossing PLACE_ORDER (TRADE + FEE -> per-asset sum of deltas === 0)
+      const crossBuy = Engine.process(
+        state,
+        {
+          commandId: 'cb6-buy-cross',
+          type: 'PLACE_ORDER',
+          userId: 'bob',
+          ts: 1003,
+          payload: {
+            orderId: 'cb6-ord-buy',
+            market: 'SOL_USDT',
+            side: Side.BUY,
+            type: OrderType.LIMIT,
+            price: '14000000000',
+            quantity: '100000000', // 1 SOL
+          },
+        },
+        createContext(seq++)
+      );
+      const tradeBalEvents = crossBuy.events.filter((e) => e.type === 'BALANCE_UPDATED');
+      const sumByAsset = new Map<string, bigint>();
+      for (const ev of tradeBalEvents) {
+        const asset = String(ev.data['asset']);
+        const delta = BigInt(String(ev.data['delta']));
+        sumByAsset.set(asset, (sumByAsset.get(asset) ?? 0n) + delta);
+      }
+      expect(sumByAsset.get('SOL')).toBe(0n);
+      expect(sumByAsset.get('USDT')).toBe(0n);
+      expect(tradeBalEvents.some((e) => e.data['userId'] === '__fee__' && e.data['reason'] === 'FEE')).toBe(true);
+
+      // 4. CANCEL_ORDER remaining 1 SOL (delta = 0)
+      const cancelSell = Engine.process(
+        state,
+        {
+          commandId: 'cb6-cancel-sell',
+          type: 'CANCEL_ORDER',
+          userId: 'alice',
+          ts: 1004,
+          payload: { orderId: 'cb6-ord-sell', market: 'SOL_USDT' },
+        },
+        createContext(seq++)
+      );
+      const cancelBalEv = cancelSell.events.find((e) => e.type === 'BALANCE_UPDATED');
+      expect(cancelBalEv?.data['reason']).toBe('CANCEL_ORDER');
+      expect(cancelBalEv?.data['delta']).toBe('0');
+
+      // 5. WITHDRAW_REQUEST (delta = 0) & WITHDRAW_COMPLETE (delta = -amount)
+      const wReq = Engine.process(
+        state,
+        {
+          commandId: 'cb6-w-req',
+          type: 'WITHDRAW_REQUEST',
+          userId: 'alice',
+          ts: 1005,
+          payload: { asset: 'SOL', amount: '100000000', withdrawalId: 'cb6-w-1' },
+        },
+        createContext(seq++)
+      );
+      expect(wReq.events[0]?.data['delta']).toBe('0');
+
+      const wComp = Engine.process(
+        state,
+        {
+          commandId: 'cb6-w-comp',
+          type: 'WITHDRAW_COMPLETE',
+          ts: 1006,
+          payload: { withdrawalId: 'cb6-w-1' },
+        },
+        createContext(seq++)
+      );
+      expect(wComp.events[0]?.data['delta']).toBe('-100000000');
+
+      Engine.checkInvariants(state);
+    });
+  });
 });

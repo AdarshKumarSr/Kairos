@@ -198,31 +198,47 @@ export class EventProjector {
             : null;
         const updatedAt = createdAt;
 
-        await tx.$executeRaw`
-          INSERT INTO "Order" (
-            "id", "clientOrderId", "userId", "market", "side", "type",
-            "price", "quantity", "quoteQuantity", "filledQuantity",
-            "status", "postOnly", "ioc", "rejectReason", "engineSeq",
-            "createdAt", "updatedAt"
-          )
-          VALUES (
-            ${orderId}, ${clientOrderId}, ${userId}, ${market},
-            ${side}::"OrderSide", ${type}::"OrderType",
-            ${price}, ${quantity}, ${quoteQuantity}, ${filledQuantity},
-            ${status}::"OrderStatus", ${postOnly}, ${ioc}, ${rejectReason}, ${engineSeq},
-            ${createdAt}, ${updatedAt}
-          )
-          ON CONFLICT ("id") DO UPDATE SET
-            "filledQuantity" = CASE WHEN EXCLUDED."engineSeq" >= "Order"."engineSeq" THEN EXCLUDED."filledQuantity" ELSE "Order"."filledQuantity" END,
-            "status" = CASE WHEN EXCLUDED."engineSeq" >= "Order"."engineSeq" THEN EXCLUDED."status" ELSE "Order"."status" END,
-            "rejectReason" = CASE WHEN EXCLUDED."engineSeq" >= "Order"."engineSeq" THEN COALESCE(EXCLUDED."rejectReason", "Order"."rejectReason") ELSE "Order"."rejectReason" END,
-            "engineSeq" = CASE WHEN EXCLUDED."engineSeq" >= "Order"."engineSeq" THEN EXCLUDED."engineSeq" ELSE "Order"."engineSeq" END,
-            "updatedAt" = CASE WHEN EXCLUDED."engineSeq" >= "Order"."engineSeq" THEN EXCLUDED."updatedAt" ELSE "Order"."updatedAt" END,
-            "clientOrderId" = COALESCE("Order"."clientOrderId", EXCLUDED."clientOrderId"),
-            "price" = COALESCE(EXCLUDED."price", "Order"."price"),
-            "quantity" = CASE WHEN "Order"."quantity" = 0 THEN EXCLUDED."quantity" ELSE "Order"."quantity" END,
-            "quoteQuantity" = COALESCE(EXCLUDED."quoteQuantity", "Order"."quoteQuantity");
-        `;
+        if (event.type === 'ORDER_REJECTED') {
+          await tx.$executeRaw`
+            INSERT INTO "Order" (
+              "id", "clientOrderId", "userId", "market", "side", "type",
+              "price", "quantity", "quoteQuantity", "filledQuantity",
+              "status", "postOnly", "ioc", "rejectReason", "engineSeq",
+              "createdAt", "updatedAt"
+            )
+            VALUES (
+              ${orderId}, ${clientOrderId}, ${userId}, ${market},
+              ${side}::"OrderSide", ${type}::"OrderType",
+              ${price}, ${quantity}, ${quoteQuantity}, ${filledQuantity},
+              ${status}::"OrderStatus", ${postOnly}, ${ioc}, ${rejectReason}, ${engineSeq},
+              ${createdAt}, ${updatedAt}
+            )
+            ON CONFLICT ("id") DO NOTHING;
+          `;
+        } else {
+          await tx.$executeRaw`
+            INSERT INTO "Order" (
+              "id", "clientOrderId", "userId", "market", "side", "type",
+              "price", "quantity", "quoteQuantity", "filledQuantity",
+              "status", "postOnly", "ioc", "rejectReason", "engineSeq",
+              "createdAt", "updatedAt"
+            )
+            VALUES (
+              ${orderId}, ${clientOrderId}, ${userId}, ${market},
+              ${side}::"OrderSide", ${type}::"OrderType",
+              ${price}, ${quantity}, ${quoteQuantity}, ${filledQuantity},
+              ${status}::"OrderStatus", ${postOnly}, ${ioc}, ${rejectReason}, ${engineSeq},
+              ${createdAt}, ${updatedAt}
+            )
+            ON CONFLICT ("id") DO UPDATE SET
+              "filledQuantity" = CASE WHEN EXCLUDED."engineSeq" >= "Order"."engineSeq" THEN EXCLUDED."filledQuantity" ELSE "Order"."filledQuantity" END,
+              "status" = CASE WHEN EXCLUDED."engineSeq" >= "Order"."engineSeq" THEN EXCLUDED."status" ELSE "Order"."status" END,
+              "rejectReason" = CASE WHEN EXCLUDED."engineSeq" >= "Order"."engineSeq" THEN COALESCE(EXCLUDED."rejectReason", "Order"."rejectReason") ELSE "Order"."rejectReason" END,
+              "engineSeq" = CASE WHEN EXCLUDED."engineSeq" >= "Order"."engineSeq" THEN EXCLUDED."engineSeq" ELSE "Order"."engineSeq" END,
+              "updatedAt" = CASE WHEN EXCLUDED."engineSeq" >= "Order"."engineSeq" THEN EXCLUDED."updatedAt" ELSE "Order"."updatedAt" END,
+              "clientOrderId" = COALESCE("Order"."clientOrderId", EXCLUDED."clientOrderId");
+          `;
+        }
 
         summary.ordersUpserted++;
         break;
@@ -256,7 +272,7 @@ export class EventProjector {
             ${makerOrderId}, ${takerOrderId}, ${makerUserId}, ${takerUserId},
             ${takerSide}::"OrderSide", ${makerFee}, ${takerFee}
           )
-          ON CONFLICT ("engineSeq", "createdAt") DO NOTHING;
+          ON CONFLICT ("id", "createdAt") DO NOTHING;
         `;
 
         summary.tradesInserted++;
@@ -268,44 +284,58 @@ export class EventProjector {
         const asset = String(d.asset);
         const available = BigInt(String(d.available));
         const locked = BigInt(String(d.locked));
-        const rawDelta =
-          d.delta !== undefined && d.delta !== null ? String(d.delta) : undefined;
-        const delta = rawDelta ? BigInt(rawDelta) : 0n;
         const rawReason = String(d.reason ?? 'ADJUSTMENT');
+        const mappedReason = mapToLedgerReason(rawReason);
+        const requiresDelta =
+          mappedReason === 'TRADE' ||
+          mappedReason === 'FEE' ||
+          mappedReason === 'DEPOSIT' ||
+          mappedReason === 'WITHDRAWAL';
+        const rawDelta =
+          d.delta !== undefined && d.delta !== null && String(d.delta).trim() !== ''
+            ? String(d.delta).trim()
+            : undefined;
+        if (requiresDelta && rawDelta === undefined) {
+          throw new Error(
+            `Missing mandatory delta on BALANCE_UPDATED event for reason '${rawReason}' (engineSeq=${event.engineSeq}, userId=${userId}, asset=${asset})`
+          );
+        }
+        const delta = rawDelta !== undefined ? BigInt(rawDelta) : 0n;
         const refId = d.refId ? String(d.refId) : undefined;
         const withdrawalId = d.withdrawalId ? String(d.withdrawalId) : undefined;
 
-        if (this.autoCreateUsers && !this.userCache.has(userId)) {
+        if (userId !== '__fee__') {
+          if (this.autoCreateUsers && !this.userCache.has(userId)) {
+            await tx.$executeRaw`
+              INSERT INTO "User" ("id", "email", "passwordHash", "updatedAt")
+              VALUES (${userId}, ${userId || 'user'} || '@cex.local', 'dummy_hash', NOW())
+              ON CONFLICT ("id") DO NOTHING;
+            `;
+            this.userCache.add(userId);
+          }
+
+          const assetId = await this.getAssetId(tx, asset);
+
+          // 1. Upsert Balance conditionally on engineSeq
           await tx.$executeRaw`
-            INSERT INTO "User" ("id", "email", "passwordHash", "updatedAt")
-            VALUES (${userId}, ${userId || 'user'} || '@cex.local', 'dummy_hash', NOW())
-            ON CONFLICT ("id") DO NOTHING;
+            INSERT INTO "Balance" ("id", "userId", "assetId", "available", "locked", "lastEngineSeq")
+            VALUES (
+              gen_random_uuid()::text,
+              ${userId},
+              ${assetId},
+              ${available},
+              ${locked},
+              ${engineSeq}
+            )
+            ON CONFLICT ("userId", "assetId") DO UPDATE SET
+              "available" = CASE WHEN EXCLUDED."lastEngineSeq" >= "Balance"."lastEngineSeq" THEN EXCLUDED."available" ELSE "Balance"."available" END,
+              "locked" = CASE WHEN EXCLUDED."lastEngineSeq" >= "Balance"."lastEngineSeq" THEN EXCLUDED."locked" ELSE "Balance"."locked" END,
+              "lastEngineSeq" = CASE WHEN EXCLUDED."lastEngineSeq" >= "Balance"."lastEngineSeq" THEN EXCLUDED."lastEngineSeq" ELSE "Balance"."lastEngineSeq" END;
           `;
-          this.userCache.add(userId);
+          summary.balancesUpserted++;
         }
 
-        const assetId = await this.getAssetId(tx, asset);
-
-        // 1. Upsert Balance conditionally on engineSeq
-        await tx.$executeRaw`
-          INSERT INTO "Balance" ("id", "userId", "assetId", "available", "locked", "lastEngineSeq")
-          VALUES (
-            gen_random_uuid()::text,
-            ${userId},
-            ${assetId},
-            ${available},
-            ${locked},
-            ${engineSeq}
-          )
-          ON CONFLICT ("userId", "assetId") DO UPDATE SET
-            "available" = CASE WHEN EXCLUDED."lastEngineSeq" >= "Balance"."lastEngineSeq" THEN EXCLUDED."available" ELSE "Balance"."available" END,
-            "locked" = CASE WHEN EXCLUDED."lastEngineSeq" >= "Balance"."lastEngineSeq" THEN EXCLUDED."locked" ELSE "Balance"."locked" END,
-            "lastEngineSeq" = CASE WHEN EXCLUDED."lastEngineSeq" >= "Balance"."lastEngineSeq" THEN EXCLUDED."lastEngineSeq" ELSE "Balance"."lastEngineSeq" END;
-        `;
-        summary.balancesUpserted++;
-
         // 2. Insert LedgerEntry (idempotent ON CONFLICT DO NOTHING)
-        const mappedReason = mapToLedgerReason(rawReason);
         const ledgerRefId = refId ?? withdrawalId ?? null;
 
         await tx.$executeRaw`
@@ -338,7 +368,14 @@ export class EventProjector {
         }
 
         if (withdrawalId) {
-          const withdrawAmount = delta < 0n ? -delta : delta > 0n ? delta : 0n;
+          const withdrawAmount =
+            d.amount !== undefined && d.amount !== null
+              ? BigInt(String(d.amount))
+              : delta < 0n
+                ? -delta
+                : delta > 0n
+                  ? delta
+                  : 0n;
           if (rawReason === 'WITHDRAW_REQUEST') {
             await tx.$executeRaw`
               INSERT INTO "Withdrawal" ("id", "userId", "asset", "amount", "status", "createdAt")

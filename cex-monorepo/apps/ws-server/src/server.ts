@@ -35,10 +35,11 @@ export class WsServer {
   constructor(options: WsServerOptions & { cmdRedis?: Redis; subRedis?: Redis } = {}) {
     this.port = options.port ?? 8080;
     this.actualPort = this.port;
-    this.jwtSecret =
-      options.jwtSecret ??
-      process.env.JWT_ACCESS_SECRET ??
-      'test-jwt-access-secret-minimum-32-chars-long';
+    const jwtSecret = options.jwtSecret ?? process.env.JWT_ACCESS_SECRET;
+    if (!jwtSecret) {
+      throw new Error('JWT_ACCESS_SECRET is required');
+    }
+    this.jwtSecret = jwtSecret;
     this.pingIntervalMs = options.pingIntervalMs ?? 20000;
     this.maxSubscriptions = options.maxSubscriptions ?? 50;
     this.rateLimitPerSec = options.rateLimitPerSec ?? 20;

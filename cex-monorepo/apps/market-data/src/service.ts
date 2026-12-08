@@ -376,7 +376,7 @@ export class MarketDataService {
 
       case 'BALANCE_UPDATED': {
         const userId = d.userId ? String(d.userId) : null;
-        if (!userId || userId === 'unknown') break;
+        if (!userId || userId === 'unknown' || userId === '__fee__') break;
 
         const balMsg: UserBalanceUpdateMessage = {
           e: 'balanceUpdate',

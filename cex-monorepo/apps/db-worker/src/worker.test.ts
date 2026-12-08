@@ -299,6 +299,194 @@ describe('Phase 11: DB Worker (Idempotent PostgreSQL Projection)', () => {
       });
       expect(ledgers.length).toBeGreaterThanOrEqual(3);
     });
+
+    it('preserves OPEN/FILLED orders on ORDER_REJECTED, inserts new REJECTED orders, and surfaces (userId, clientOrderId) invariant violations in PostgreSQL', async () => {
+      const projector = new EventProjector({
+        autoCreateUsers: true,
+        autoCreateAssets: true,
+      });
+      await projector.init(prisma);
+
+      const now = Date.now();
+
+      // 1. OPEN order followed by rejected unauthorized cancellation + FILLED order followed by late cancel + brand-new rejected order
+      await prisma.$transaction(async (tx) => {
+        await projector.projectBatch(tx, [
+          {
+            engineSeq: '100',
+            commandId: 'cmd-cb5-open',
+            type: 'ORDER_PLACED',
+            ts: now,
+            data: {
+              orderId: 'cb5-ord-open',
+              clientOrderId: 'cb5-cid-open',
+              userId: userA,
+              market: 'SOL_USDT',
+              side: 'BUY',
+              type: 'LIMIT',
+              price: '14000000000',
+              quantity: '200000000',
+              filledQuantity: '0',
+            },
+          },
+          {
+            engineSeq: '101',
+            commandId: 'cmd-cb5-unauth-cancel',
+            type: 'ORDER_REJECTED',
+            ts: now + 10,
+            data: {
+              orderId: 'cb5-ord-open',
+              userId: userB,
+              market: 'SOL_USDT',
+              code: 'NOT_OWNER',
+              reason: 'Cannot cancel an order placed by another user',
+            },
+          },
+          {
+            engineSeq: '102',
+            commandId: 'cmd-cb5-place-filled',
+            type: 'ORDER_PLACED',
+            ts: now + 20,
+            data: {
+              orderId: 'cb5-ord-filled',
+              clientOrderId: 'cb5-cid-filled',
+              userId: userA,
+              market: 'SOL_USDT',
+              side: 'SELL',
+              type: 'LIMIT',
+              price: '14500000000',
+              quantity: '500000000',
+              filledQuantity: '0',
+            },
+          },
+          {
+            engineSeq: '103',
+            commandId: 'cmd-cb5-fill',
+            type: 'ORDER_UPDATED',
+            ts: now + 30,
+            data: {
+              orderId: 'cb5-ord-filled',
+              userId: userA,
+              market: 'SOL_USDT',
+              side: 'SELL',
+              type: 'LIMIT',
+              price: '14500000000',
+              quantity: '500000000',
+              filledQuantity: '500000000',
+            },
+          },
+          {
+            engineSeq: '104',
+            commandId: 'cmd-cb5-late-cancel',
+            type: 'ORDER_REJECTED',
+            ts: now + 40,
+            data: {
+              orderId: 'cb5-ord-filled',
+              userId: userA,
+              market: 'SOL_USDT',
+              code: 'ORDER_NOT_FOUND',
+              reason: 'Order not found or already filled/cancelled',
+            },
+          },
+          {
+            engineSeq: '105',
+            commandId: 'cmd-cb5-brand-new-reject',
+            type: 'ORDER_REJECTED',
+            ts: now + 50,
+            data: {
+              orderId: 'cb5-ord-rejected-new',
+              clientOrderId: 'cb5-cid-rejected-new',
+              userId: userA,
+              market: 'SOL_USDT',
+              side: 'BUY',
+              type: 'LIMIT',
+              price: '14000000000',
+              quantity: '100000000',
+              code: 'INSUFFICIENT_FUNDS',
+              reason: 'Insufficient balance',
+            },
+          },
+        ]);
+      });
+
+      const openOrder = await prisma.order.findUnique({ where: { id: 'cb5-ord-open' } });
+      expect(openOrder).toMatchObject({
+        id: 'cb5-ord-open',
+        status: 'OPEN',
+        filledQuantity: 0n,
+        engineSeq: 100n,
+        rejectReason: null,
+      });
+
+      const filledOrder = await prisma.order.findUnique({ where: { id: 'cb5-ord-filled' } });
+      expect(filledOrder).toMatchObject({
+        id: 'cb5-ord-filled',
+        status: 'FILLED',
+        filledQuantity: 500_000_000n,
+        engineSeq: 103n,
+        rejectReason: null,
+      });
+
+      const newRejectedOrder = await prisma.order.findUnique({
+        where: { id: 'cb5-ord-rejected-new' },
+      });
+      expect(newRejectedOrder).toMatchObject({
+        id: 'cb5-ord-rejected-new',
+        status: 'REJECTED',
+        rejectReason: 'Insufficient balance',
+        engineSeq: 105n,
+      });
+
+      // 2. Replay of the same brand-new ORDER_REJECTED (same id) is idempotently ignored
+      await prisma.$transaction(async (tx) => {
+        await projector.projectBatch(tx, [
+          {
+            engineSeq: '105',
+            commandId: 'cmd-cb5-brand-new-reject',
+            type: 'ORDER_REJECTED',
+            ts: now + 50,
+            data: {
+              orderId: 'cb5-ord-rejected-new',
+              clientOrderId: 'cb5-cid-rejected-new',
+              userId: userA,
+              market: 'SOL_USDT',
+              side: 'BUY',
+              type: 'LIMIT',
+              price: '14000000000',
+              quantity: '100000000',
+              code: 'INSUFFICIENT_FUNDS',
+              reason: 'Insufficient balance',
+            },
+          },
+        ]);
+      });
+
+      // 3. Different orderId with an already-existing (userId, clientOrderId) surfaces unique constraint violation (23505)
+      await expect(
+        prisma.$transaction(async (tx) => {
+          await projector.projectBatch(tx, [
+            {
+              engineSeq: '106',
+              commandId: 'cmd-cb5-dup-cid',
+              type: 'ORDER_REJECTED',
+              ts: now + 60,
+              data: {
+                orderId: 'cb5-ord-different-id',
+                clientOrderId: 'cb5-cid-open',
+                userId: userA,
+                market: 'SOL_USDT',
+                side: 'BUY',
+                type: 'LIMIT',
+                price: '14000000000',
+                quantity: '100000000',
+                code: 'VALIDATION_ERROR',
+                reason: 'Duplicate clientOrderId with different orderId',
+              },
+            },
+          ]);
+        })
+      ).rejects.toThrow(/Order_userId_clientOrderId_key|23505/);
+    });
   });
 
   describe('2. Invariant 8: Idempotency (Double Replay Test)', () => {
@@ -461,6 +649,7 @@ describe('Phase 11: DB Worker (Idempotent PostgreSQL Projection)', () => {
               asset: 'USDT',
               available: '800000000000', // 8,000 USDT
               locked: '0',
+              delta: '-200000000000',
               reason: 'TRADE',
             },
           },
@@ -496,6 +685,7 @@ describe('Phase 11: DB Worker (Idempotent PostgreSQL Projection)', () => {
               asset: 'USDT',
               available: '100000000000', // 1,000 USDT (older!)
               locked: '0',
+              delta: '100000000000',
               reason: 'DEPOSIT',
             },
           },
@@ -567,6 +757,7 @@ describe('Phase 11: DB Worker (Idempotent PostgreSQL Projection)', () => {
             asset: 'USDT',
             available: (i * 100000000).toString(),
             locked: '0',
+            delta: '100000000',
             reason: 'DEPOSIT',
           },
         };
@@ -655,6 +846,7 @@ describe('Phase 11: DB Worker (Idempotent PostgreSQL Projection)', () => {
           asset: 'SOL',
           available: '500000000',
           locked: '0',
+          delta: '500000000',
           reason: 'DEPOSIT',
         },
       };
@@ -728,6 +920,7 @@ describe('Phase 11: DB Worker (Idempotent PostgreSQL Projection)', () => {
             asset: 'USDT',
             available: (i * 200000000).toString(),
             locked: '0',
+            delta: '200000000',
             reason: 'DEPOSIT',
           },
         };
@@ -767,6 +960,9 @@ describe('Phase 11: DB Worker (Idempotent PostgreSQL Projection)', () => {
       });
       await prisma.order.deleteMany({
         where: { userId: { in: simUsers } },
+      });
+      await prisma.ledgerEntry.deleteMany({
+        where: { userId: { in: [...simUsers, '__fee__'] } },
       });
 
       const allEvents: Event[] = [];
@@ -880,8 +1076,605 @@ describe('Phase 11: DB Worker (Idempotent PostgreSQL Projection)', () => {
           expect(dbBal?.locked).toBe(engineBal.locked);
         }
       }
+
+      // 5. Assert CB-6: LedgerEntry conservation per trade engineSeq and total balance reconciliation!
+      const allLedgers = await prisma.ledgerEntry.findMany({
+        where: { userId: { in: [...simUsers, '__fee__'] } },
+      });
+
+      // Every simulated user's sum(LedgerEntry.delta) === available + locked
+      for (const u of simUsers) {
+        for (const asset of ['USDT', 'SOL']) {
+          const engineBal = state.balanceManager.get(u, asset);
+          const ledgerSum = allLedgers
+            .filter((l) => l.userId === u && l.asset === asset)
+            .reduce((acc, l) => acc + l.delta, 0n);
+          expect(ledgerSum).toBe(engineBal.available + engineBal.locked);
+        }
+      }
+
+      // Fee account ledger sum matches Engine feeAccounts
+      for (const asset of ['USDT', 'SOL']) {
+        const feeSum = allLedgers
+          .filter((l) => l.userId === '__fee__' && l.asset === asset)
+          .reduce((acc, l) => acc + l.delta, 0n);
+        expect(feeSum).toBe(state.balanceManager.getFee(asset));
+      }
+
+      // Trade + Fee conservation per engineSeq per asset === 0
+      const tradeSeqs = new Set(
+        allLedgers.filter((l) => l.reason === 'TRADE').map((l) => l.engineSeq)
+      );
+      expect(tradeSeqs.size).toBeGreaterThan(0);
+      for (const tSeq of tradeSeqs) {
+        for (const asset of ['USDT', 'SOL']) {
+          const seqSum = allLedgers
+            .filter(
+              (l) =>
+                l.engineSeq === tSeq &&
+                l.asset === asset &&
+                (l.reason === 'TRADE' || l.reason === 'FEE')
+            )
+            .reduce((acc, l) => acc + l.delta, 0n);
+          expect(seqSum).toBe(0n);
+        }
+      }
     },
     30000
   );
+  });
+
+  describe('7. CB-6 Missing Mandatory Delta Validation & Gateway/Worker Concurrency', () => {
+    const raceUser = 'user-cb6-race';
+
+    beforeEach(async () => {
+      await prisma.order.deleteMany({ where: { userId: raceUser } });
+      await prisma.balance.deleteMany({ where: { userId: raceUser } });
+      await prisma.ledgerEntry.deleteMany({ where: { userId: raceUser } });
+      await prisma.deposit.deleteMany({ where: { userId: raceUser } });
+    });
+
+    it('rejects missing delta for mandatory reasons (TRADE, FEE, DEPOSIT, WITHDRAWAL) instead of defaulting to 0', async () => {
+      const projector = new EventProjector({
+        autoCreateUsers: true,
+        autoCreateAssets: true,
+      });
+      await projector.init(prisma);
+
+      for (const reason of ['TRADE', 'FEE', 'DEPOSIT', 'WITHDRAWAL'] as const) {
+        await expect(
+          prisma.$transaction(async (tx) => {
+            await projector.projectBatch(tx, [
+              {
+                engineSeq: '500',
+                commandId: `cmd-missing-delta-${reason}`,
+                type: 'BALANCE_UPDATED',
+                ts: Date.now(),
+                data: {
+                  userId: reason === 'FEE' ? '__fee__' : raceUser,
+                  asset: 'USDT',
+                  available: '100000000',
+                  locked: '0',
+                  reason,
+                },
+              },
+            ]);
+          })
+        ).rejects.toThrow(/Missing mandatory delta/);
+      }
+    });
+
+    it('prevents stale Gateway writes (seq 104) from overwriting Worker projections (seq 105) in both worker-first and gateway-first orders, and prevents duplicate deposit credits', async () => {
+      const projector = new EventProjector({
+        autoCreateUsers: true,
+        autoCreateAssets: true,
+      });
+      await projector.init(prisma);
+
+      await prisma.user.upsert({
+        where: { id: raceUser },
+        update: {},
+        create: {
+          id: raceUser,
+          email: `${raceUser}@cex.local`,
+          passwordHash: 'dummy_hash',
+        },
+      });
+      const usdtAsset = await prisma.asset.findUniqueOrThrow({ where: { symbol: 'USDT' } });
+
+      const gatewayOrderUpsert = async (seq: bigint, status: 'OPEN' | 'FILLED', filledQty: bigint) => {
+        const now = new Date();
+        await prisma.$executeRaw`
+          INSERT INTO "Order" (
+            "id", "clientOrderId", "userId", "market", "side", "type",
+            "price", "quantity", "quoteQuantity", "filledQuantity",
+            "status", "postOnly", "ioc", "engineSeq", "createdAt", "updatedAt"
+          )
+          VALUES (
+            'cb6-race-order-1', 'cb6-race-cid-1', ${raceUser}, 'SOL_USDT',
+            'BUY'::"OrderSide", 'LIMIT'::"OrderType",
+            14000000000, 100000000, NULL, ${filledQty},
+            ${status}::"OrderStatus", false, false,
+            ${seq}, ${now}, ${now}
+          )
+          ON CONFLICT ("id") DO UPDATE SET
+            "status" = EXCLUDED."status",
+            "filledQuantity" = EXCLUDED."filledQuantity",
+            "engineSeq" = EXCLUDED."engineSeq",
+            "updatedAt" = EXCLUDED."updatedAt"
+          WHERE "Order"."engineSeq" < EXCLUDED."engineSeq";
+        `;
+      };
+
+      const gatewayBalanceUpsert = async (seq: bigint, avail: bigint, locked: bigint) => {
+        await prisma.$executeRaw`
+          INSERT INTO "Balance" ("id", "userId", "assetId", "available", "locked", "lastEngineSeq")
+          VALUES (
+            gen_random_uuid()::text,
+            ${raceUser},
+            ${usdtAsset.id},
+            ${avail},
+            ${locked},
+            ${seq}
+          )
+          ON CONFLICT ("userId", "assetId") DO UPDATE SET
+            "available" = EXCLUDED."available",
+            "locked" = EXCLUDED."locked",
+            "lastEngineSeq" = EXCLUDED."lastEngineSeq"
+          WHERE "Balance"."lastEngineSeq" < EXCLUDED."lastEngineSeq";
+        `;
+      };
+
+      // A. Worker-first (seq 105), then stale Gateway (seq 104) -> seq 105 preserved
+      await prisma.$transaction(async (tx) => {
+        await projector.projectBatch(tx, [
+          {
+            engineSeq: '105',
+            commandId: 'cmd-worker-105',
+            type: 'ORDER_UPDATED',
+            ts: 1700001000105,
+            data: {
+              orderId: 'cb6-race-order-1',
+              userId: raceUser,
+              market: 'SOL_USDT',
+              side: 'BUY',
+              type: 'LIMIT',
+              price: '14000000000',
+              quantity: '100000000',
+              filledQuantity: '100000000',
+              status: 'FILLED',
+            },
+          },
+          {
+            engineSeq: '105',
+            commandId: 'cmd-worker-bal-105',
+            type: 'BALANCE_UPDATED',
+            ts: 1700001000105,
+            data: {
+              userId: raceUser,
+              asset: 'USDT',
+              available: '50000000000',
+              locked: '0',
+              delta: '-14000000000',
+              reason: 'TRADE',
+            },
+          },
+        ]);
+      });
+
+      await gatewayOrderUpsert(104n, 'OPEN', 0n);
+      await gatewayBalanceUpsert(104n, 64000000000n, 14000000000n);
+
+      let orderRow = await prisma.order.findUniqueOrThrow({ where: { id: 'cb6-race-order-1' } });
+      expect(orderRow.status).toBe('FILLED');
+      expect(orderRow.filledQuantity).toBe(100000000n);
+      expect(orderRow.engineSeq).toBe(105n);
+
+      let balRow = await prisma.balance.findUniqueOrThrow({
+        where: { userId_assetId: { userId: raceUser, assetId: usdtAsset.id } },
+      });
+      expect(balRow.available).toBe(50000000000n);
+      expect(balRow.locked).toBe(0n);
+      expect(balRow.lastEngineSeq).toBe(105n);
+
+      // B. Gateway-first (seq 104 on fresh order), then Worker (seq 105) -> Worker advances cleanly
+      await prisma.order.deleteMany({ where: { userId: raceUser } });
+      await prisma.balance.deleteMany({ where: { userId: raceUser } });
+
+      await gatewayOrderUpsert(104n, 'OPEN', 0n);
+      await gatewayBalanceUpsert(104n, 64000000000n, 14000000000n);
+
+      await prisma.$transaction(async (tx) => {
+        await projector.projectBatch(tx, [
+          {
+            engineSeq: '105',
+            commandId: 'cmd-worker-105-b',
+            type: 'ORDER_UPDATED',
+            ts: 1700001000106,
+            data: {
+              orderId: 'cb6-race-order-1',
+              userId: raceUser,
+              market: 'SOL_USDT',
+              side: 'BUY',
+              type: 'LIMIT',
+              price: '14000000000',
+              quantity: '100000000',
+              filledQuantity: '100000000',
+              status: 'FILLED',
+            },
+          },
+          {
+            engineSeq: '105',
+            commandId: 'cmd-worker-bal-105-b',
+            type: 'BALANCE_UPDATED',
+            ts: 1700001000106,
+            data: {
+              userId: raceUser,
+              asset: 'USDT',
+              available: '50000000000',
+              locked: '0',
+              delta: '-14000000000',
+              reason: 'TRADE',
+            },
+          },
+        ]);
+      });
+
+      orderRow = await prisma.order.findUniqueOrThrow({ where: { id: 'cb6-race-order-1' } });
+      expect(orderRow.status).toBe('FILLED');
+      expect(orderRow.engineSeq).toBe(105n);
+
+      balRow = await prisma.balance.findUniqueOrThrow({
+        where: { userId_assetId: { userId: raceUser, assetId: usdtAsset.id } },
+      });
+      expect(balRow.available).toBe(50000000000n);
+      expect(balRow.lastEngineSeq).toBe(105n);
+
+      // C. Concurrent deposit + duplicate processing at seq 200 -> NO double credit!
+      await prisma.balance.deleteMany({ where: { userId: raceUser } });
+      await prisma.ledgerEntry.deleteMany({ where: { userId: raceUser } });
+
+      await Promise.all([
+        gatewayBalanceUpsert(200n, 100000000000n, 0n),
+        prisma.$transaction(async (tx) => {
+          await projector.projectBatch(tx, [
+            {
+              engineSeq: '200',
+              commandId: 'cmd-dep-200',
+              type: 'BALANCE_UPDATED',
+              ts: 1700001000200,
+              data: {
+                userId: raceUser,
+                asset: 'USDT',
+                available: '100000000000',
+                locked: '0',
+                delta: '100000000000',
+                reason: 'DEPOSIT',
+                refId: 'dep-cb6-race-200',
+              },
+            },
+          ]);
+        }),
+      ]);
+
+      // Replay Gateway at same seq 200 -> still no double credit
+      await gatewayBalanceUpsert(200n, 100000000000n, 0n);
+
+      balRow = await prisma.balance.findUniqueOrThrow({
+        where: { userId_assetId: { userId: raceUser, assetId: usdtAsset.id } },
+      });
+      expect(balRow.available).toBe(100000000000n);
+      expect(balRow.locked).toBe(0n);
+      expect(balRow.lastEngineSeq).toBe(200n);
+    });
+
+    it('reconstructs exact LOCK, price-improvement refund, and UNLOCK amounts for LIMIT BUY partial fill at 95 USDT (limit 100 USDT) followed by CANCEL_ORDER', async () => {
+      const buyer = raceUser;
+      const seller = 'user-cb6-pi-seller';
+      const SCALE = 100_000_000n;
+      const lockForBuyLimit = (price: bigint, qty: bigint) =>
+        (price * qty + SCALE - 1n) / SCALE;
+
+      await prisma.order.deleteMany({ where: { userId: { in: [buyer, seller] } } });
+      await prisma.balance.deleteMany({ where: { userId: { in: [buyer, seller] } } });
+      await prisma.ledgerEntry.deleteMany({ where: { userId: { in: [buyer, seller, '__fee__'] } } });
+      await prisma.trade.deleteMany({
+        where: { OR: [{ makerUserId: seller }, { takerUserId: buyer }] },
+      });
+
+      const BTC_USDT: MarketConfig = {
+        symbol: 'BTC_USDT',
+        baseAsset: 'BTC',
+        quoteAsset: 'USDT',
+        tickSize: '1000000',
+        lotSize: '100000',
+        minNotional: '500000000',
+        makerFeeBps: 8,
+        takerFeeBps: 10,
+        status: MarketStatus.ACTIVE,
+      };
+
+      const state = Engine.createInitialState([BTC_USDT]);
+      let seq = 1n;
+      const events: Event[] = [];
+
+      // 1. Seed 500 USDT to buyer and 2 BTC to seller
+      events.push(
+        ...Engine.process(
+          state,
+          {
+            commandId: 'pi-dep-buyer',
+            type: 'DEPOSIT',
+            userId: buyer,
+            ts: 1000,
+            payload: { asset: 'USDT', amount: (500n * SCALE).toString(), refId: 'pi-dep-b' },
+          },
+          ctx(seq++)
+        ).events,
+        ...Engine.process(
+          state,
+          {
+            commandId: 'pi-dep-seller',
+            type: 'DEPOSIT',
+            userId: seller,
+            ts: 1001,
+            payload: { asset: 'BTC', amount: (2n * SCALE).toString(), refId: 'pi-dep-s' },
+          },
+          ctx(seq++)
+        ).events
+      );
+
+      // 2. Seller rests SELL 1 BTC @ 95 USDT
+      events.push(
+        ...Engine.process(
+          state,
+          {
+            commandId: 'pi-sell-1',
+            type: 'PLACE_ORDER',
+            userId: seller,
+            ts: 1002,
+            payload: {
+              orderId: 'pi-ord-sell',
+              market: 'BTC_USDT',
+              side: Side.SELL,
+              type: OrderType.LIMIT,
+              price: (95n * SCALE).toString(),
+              quantity: (1n * SCALE).toString(),
+            },
+          },
+          ctx(seq++)
+        ).events
+      );
+
+      // 3. Buyer places LIMIT BUY 2 BTC @ 100 USDT -> 1 BTC fills @ 95 USDT, 1 BTC rests
+      const buyPlaceRes = Engine.process(
+        state,
+        {
+          commandId: 'pi-buy-1',
+          type: 'PLACE_ORDER',
+          userId: buyer,
+          ts: 1003,
+          payload: {
+            orderId: 'pi-ord-buy',
+            market: 'BTC_USDT',
+            side: Side.BUY,
+            type: OrderType.LIMIT,
+            price: (100n * SCALE).toString(),
+            quantity: (2n * SCALE).toString(),
+          },
+        },
+        ctx(seq++)
+      );
+      events.push(...buyPlaceRes.events);
+
+      // Engine state right after partial fill:
+      // Initial lock = 200 USDT, consumed lock = 100 USDT, refund = 5 USDT, remaining locked = 100 USDT
+      // Available USDT = 500 - 200 + 5 = 305 USDT
+      const midBal = state.balanceManager.get(buyer, 'USDT');
+      expect(midBal.available).toBe(305n * SCALE);
+      expect(midBal.locked).toBe(100n * SCALE);
+
+      // 4. Buyer cancels remaining 1 BTC -> unlocks 100 USDT
+      const cancelRes = Engine.process(
+        state,
+        {
+          commandId: 'pi-buy-cancel',
+          type: 'CANCEL_ORDER',
+          userId: buyer,
+          ts: 1004,
+          payload: { orderId: 'pi-ord-buy', market: 'BTC_USDT' },
+        },
+        ctx(seq++)
+      );
+      events.push(...cancelRes.events);
+
+      const finalEngineUsdt = state.balanceManager.get(buyer, 'USDT');
+      const finalEngineBtc = state.balanceManager.get(buyer, 'BTC');
+      expect(finalEngineUsdt.available).toBe(405n * SCALE); // 500 - 95 = 405 USDT
+      expect(finalEngineUsdt.locked).toBe(0n);
+      expect(finalEngineBtc.available).toBe(99_900_000n); // 1 BTC - 0.001 BTC (10 bps taker fee)
+
+      // Project all events to live PostgreSQL
+      const projector = new EventProjector({ autoCreateUsers: true, autoCreateAssets: true });
+      await projector.init(prisma);
+      await prisma.$transaction(async (tx) => {
+        await projector.projectBatch(tx, events);
+      });
+
+      // Reconstruct LOCK, consumed lock, refund, remaining locked, and UNLOCK from immutable Order + Trade + LedgerEntry
+      const orderRow = await prisma.order.findUniqueOrThrow({ where: { id: 'pi-ord-buy' } });
+      const fills = await prisma.trade.findMany({
+        where: { takerOrderId: orderRow.id },
+        orderBy: [{ engineSeq: 'asc' }, { id: 'asc' }],
+      });
+      const ledgers = await prisma.ledgerEntry.findMany({
+        where: { userId: buyer },
+        orderBy: { engineSeq: 'asc' },
+      });
+
+      const initialLock = lockForBuyLimit(orderRow.price!, orderRow.quantity);
+      let remQty = orderRow.quantity;
+      let remLock = initialLock;
+      let totalConsumedFromLock = 0n;
+      let totalRefund = 0n;
+      let totalQuoteSpent = 0n;
+
+      for (const fill of fills) {
+        const quoteAmt = (fill.price * fill.quantity) / SCALE;
+        remQty -= fill.quantity;
+        const newNeeded = remQty === 0n ? 0n : lockForBuyLimit(orderRow.price!, remQty);
+        const consumed = remLock - newNeeded;
+        const refund = consumed > quoteAmt ? consumed - quoteAmt : 0n;
+        totalConsumedFromLock += consumed;
+        totalRefund += refund;
+        totalQuoteSpent += quoteAmt;
+        remLock = newNeeded;
+      }
+
+      const unlockedOnCancel = orderRow.status === 'CANCELLED' ? remLock : 0n;
+
+      expect(initialLock).toBe(200n * SCALE);
+      expect(totalConsumedFromLock).toBe(100n * SCALE);
+      expect(totalRefund).toBe(5n * SCALE);
+      expect(totalQuoteSpent).toBe(95n * SCALE);
+      expect(remLock).toBe(100n * SCALE);
+      expect(unlockedOnCancel).toBe(100n * SCALE);
+
+      // Verify LedgerEntry records match exact engine transitions
+      const tradeUsdtLedger = ledgers.find((l) => l.asset === 'USDT' && l.reason === 'TRADE');
+      const unlockUsdtLedger = ledgers.find((l) => l.asset === 'USDT' && l.reason === 'UNLOCK');
+      const tradeBtcLedger = ledgers.find((l) => l.asset === 'BTC' && l.reason === 'TRADE');
+      expect(tradeUsdtLedger?.delta).toBe(-(95n * SCALE));
+      expect(unlockUsdtLedger?.delta).toBe(0n);
+      expect(unlockUsdtLedger?.refId).toBe('pi-ord-buy');
+      expect(tradeBtcLedger?.delta).toBe(99_900_000n);
+    });
+
+    it('strictly preserves original immutable Order terms (non-null price, NULL price, 0 quantity, quoteQuantity) across EventProjector and api-gateway writers', async () => {
+      const projector = new EventProjector({ autoCreateUsers: true, autoCreateAssets: true });
+      await projector.init(prisma);
+
+      await prisma.order.deleteMany({ where: { userId: raceUser } });
+
+      // 1. LIMIT order with non-null price and quoteQuantity = 0 followed by conflicting price, quantity, quoteQuantity
+      await prisma.$transaction(async (tx) => {
+        await projector.projectBatch(tx, [
+          {
+            engineSeq: '300',
+            commandId: 'imm-limit-1',
+            type: 'ORDER_ACCEPTED',
+            ts: 1700002000000,
+            data: {
+              orderId: 'imm-ord-limit',
+              clientOrderId: 'imm-cid-limit',
+              userId: raceUser,
+              market: 'BTC_USDT',
+              side: 'BUY',
+              type: 'LIMIT',
+              price: '10000000000', // 100 USDT
+              quantity: '200000000', // 2 BTC
+              quoteQuantity: '0',
+            },
+          },
+          {
+            engineSeq: '301',
+            commandId: 'imm-limit-2',
+            type: 'ORDER_UPDATED',
+            ts: 1700002000001,
+            data: {
+              orderId: 'imm-ord-limit',
+              userId: raceUser,
+              market: 'BTC_USDT',
+              side: 'SELL',
+              type: 'MARKET',
+              price: '99900000000',
+              quantity: '500000000',
+              quoteQuantity: '99900000000',
+              filledQuantity: '100000000',
+              status: 'PARTIALLY_FILLED',
+            },
+          },
+        ]);
+      });
+
+      // Also simulate api-gateway sequence-guarded upsert with conflicting terms
+      const now = new Date();
+      await prisma.$executeRaw`
+        INSERT INTO "Order" (
+          "id", "clientOrderId", "userId", "market", "side", "type",
+          "price", "quantity", "quoteQuantity", "filledQuantity",
+          "status", "postOnly", "ioc", "engineSeq", "createdAt", "updatedAt"
+        )
+        VALUES (
+          'imm-ord-limit', 'imm-cid-limit', ${raceUser}, 'BTC_USDT',
+          'SELL'::"OrderSide", 'MARKET'::"OrderType",
+          88800000000, 777000000, 88800000000, 200000000,
+          'FILLED'::"OrderStatus", false, false, 302, ${now}, ${now}
+        )
+        ON CONFLICT ("id") DO UPDATE SET
+          "status" = EXCLUDED."status",
+          "filledQuantity" = EXCLUDED."filledQuantity",
+          "engineSeq" = EXCLUDED."engineSeq",
+          "updatedAt" = EXCLUDED."updatedAt"
+        WHERE "Order"."engineSeq" < EXCLUDED."engineSeq";
+      `;
+
+      const limitRow = await prisma.order.findUniqueOrThrow({ where: { id: 'imm-ord-limit' } });
+      expect(limitRow.price).toBe(10000000000n);
+      expect(limitRow.quantity).toBe(200000000n);
+      expect(limitRow.quoteQuantity).toBe(0n);
+      expect(limitRow.side).toBe('BUY');
+      expect(limitRow.type).toBe('LIMIT');
+      expect(limitRow.status).toBe('FILLED');
+      expect(limitRow.filledQuantity).toBe(200000000n);
+
+      // 2. MARKET BUY with NULL price, quantity = 0, quoteQuantity = 500 USDT followed by non-null price, non-zero quantity, conflicting quoteQuantity
+      await prisma.$transaction(async (tx) => {
+        await projector.projectBatch(tx, [
+          {
+            engineSeq: '305',
+            commandId: 'imm-mkt-1',
+            type: 'ORDER_ACCEPTED',
+            ts: 1700002000005,
+            data: {
+              orderId: 'imm-ord-mkt-buy',
+              clientOrderId: 'imm-cid-mkt-buy',
+              userId: raceUser,
+              market: 'BTC_USDT',
+              side: 'BUY',
+              type: 'MARKET',
+              price: null,
+              quantity: '0',
+              quoteQuantity: '50000000000',
+            },
+          },
+          {
+            engineSeq: '306',
+            commandId: 'imm-mkt-2',
+            type: 'ORDER_UPDATED',
+            ts: 1700002000006,
+            data: {
+              orderId: 'imm-ord-mkt-buy',
+              userId: raceUser,
+              market: 'BTC_USDT',
+              side: 'BUY',
+              type: 'MARKET',
+              price: '9500000000', // conflicting non-null price
+              quantity: '100000000', // conflicting non-zero quantity (filledSoFar)
+              quoteQuantity: '123456789', // conflicting quoteQuantity
+              filledQuantity: '100000000',
+              status: 'FILLED',
+            },
+          },
+        ]);
+      });
+
+      const mktRow = await prisma.order.findUniqueOrThrow({ where: { id: 'imm-ord-mkt-buy' } });
+      expect(mktRow.price).toBeNull();
+      expect(mktRow.quantity).toBe(0n);
+      expect(mktRow.quoteQuantity).toBe(50000000000n);
+      expect(mktRow.filledQuantity).toBe(100000000n);
+      expect(mktRow.status).toBe('FILLED');
+    });
   });
 });

@@ -123,33 +123,35 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
         const resOrderId = orderSnap?.orderId ?? orderId;
         const resStatus = orderSnap?.status ?? OrderStatus.OPEN;
         const filledQty = orderSnap?.filledQuantity ?? '0';
+        const replySeq = BigInt(engineReply.engineSeq || '0');
+        const orderPrice = body.price ? BigInt(body.price) : null;
+        const orderQty = BigInt(body.quantity ?? filledQty);
+        const orderQuoteQty = body.quoteQuantity ? BigInt(body.quoteQuantity) : null;
+        const orderFilledQty = BigInt(filledQty);
+        const nowTs = new Date();
 
-        // Project order into DB for immediate read consistency
+        // Sequence-guarded read-consistency seed; db-worker remains authoritative
         try {
-          await app.prisma.order.upsert({
-            where: { id: resOrderId },
-            create: {
-              id: resOrderId,
-              clientOrderId: body.clientOrderId ?? null,
-              userId: request.user.sub,
-              market: body.market,
-              side: body.side,
-              type: body.type,
-              price: body.price ? BigInt(body.price) : null,
-              quantity: BigInt(body.quantity ?? filledQty),
-              quoteQuantity: body.quoteQuantity ? BigInt(body.quoteQuantity) : null,
-              filledQuantity: BigInt(filledQty),
-              status: resStatus,
-              postOnly: Boolean(body.postOnly),
-              ioc: Boolean(body.ioc),
-              engineSeq: BigInt(engineReply.engineSeq || '0'),
-            },
-            update: {
-              status: resStatus,
-              filledQuantity: BigInt(filledQty),
-              updatedAt: new Date(),
-            },
-          });
+          await app.prisma.$executeRaw`
+            INSERT INTO "Order" (
+              "id", "clientOrderId", "userId", "market", "side", "type",
+              "price", "quantity", "quoteQuantity", "filledQuantity",
+              "status", "postOnly", "ioc", "engineSeq", "createdAt", "updatedAt"
+            )
+            VALUES (
+              ${resOrderId}, ${body.clientOrderId ?? null}, ${request.user.sub}, ${body.market},
+              ${body.side}::"OrderSide", ${body.type}::"OrderType",
+              ${orderPrice}, ${orderQty}, ${orderQuoteQty}, ${orderFilledQty},
+              ${resStatus}::"OrderStatus", ${Boolean(body.postOnly)}, ${Boolean(body.ioc)},
+              ${replySeq}, ${nowTs}, ${nowTs}
+            )
+            ON CONFLICT ("id") DO UPDATE SET
+              "status" = EXCLUDED."status",
+              "filledQuantity" = EXCLUDED."filledQuantity",
+              "engineSeq" = EXCLUDED."engineSeq",
+              "updatedAt" = EXCLUDED."updatedAt"
+            WHERE "Order"."engineSeq" < EXCLUDED."engineSeq";
+          `;
         } catch {
           // Projection non-blocking if duplicate or DB issue
         }
@@ -196,10 +198,19 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
     const engineReply = await app.engineClient.send(cmd);
 
     if (engineReply.status === 'OK') {
+      const replySeq = BigInt(engineReply.engineSeq || '0');
       try {
         await app.prisma.order.updateMany({
-          where: { id: params.orderId, userId: request.user.sub },
-          data: { status: OrderStatus.CANCELLED, updatedAt: new Date() },
+          where: {
+            id: params.orderId,
+            userId: request.user.sub,
+            engineSeq: { lt: replySeq },
+          },
+          data: {
+            status: OrderStatus.CANCELLED,
+            engineSeq: replySeq,
+            updatedAt: new Date(),
+          },
         });
       } catch {
         // Non-blocking
@@ -418,62 +429,66 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
     };
   });
 
-  // 10. POST /wallet/deposit: Simulated deposit with daily cap validation
-  app.post('/wallet/deposit', { preHandler: [requireAuth] }, async (request, reply) => {
-    const body = depositSchema.parse(request.body);
-    const amountBig = BigInt(body.amount);
-    if (amountBig <= 0n) {
-      throw new AppError('INVALID_AMOUNT', 422, 'Deposit amount must be positive');
-    }
+  // 10. POST /wallet/deposit: Simulated deposit with daily cap validation (disabled in production)
+  if (app.gatewayConfig.NODE_ENV !== 'production') {
+    app.post('/wallet/deposit', { preHandler: [requireAuth] }, async (request, reply) => {
+      const body = depositSchema.parse(request.body);
+      const amountBig = BigInt(body.amount);
+      if (amountBig <= 0n) {
+        throw new AppError('INVALID_AMOUNT', 422, 'Deposit amount must be positive');
+      }
 
-    // 1. Single request limit against DEV_DEPOSIT_MAX
-    const devDepositMax = BigInt(process.env.DEV_DEPOSIT_MAX ?? '1000000000000');
-    if (amountBig > devDepositMax) {
-      throw new AppError(
-        'DEPOSIT_LIMIT_EXCEEDED',
-        422,
-        `Deposit amount exceeds maximum allowed limit of ${devDepositMax}`
-      );
-    }
+      // 1. Single request limit against DEV_DEPOSIT_MAX from validated gatewayConfig
+      const devDepositMax = BigInt(app.gatewayConfig.DEV_DEPOSIT_MAX);
+      if (amountBig > devDepositMax) {
+        throw new AppError(
+          'DEPOSIT_LIMIT_EXCEEDED',
+          422,
+          `Deposit amount exceeds maximum allowed limit of ${devDepositMax}`
+        );
+      }
 
-    // 2. Asset validation
-    let asset = await app.prisma.asset.findUnique({
-      where: { symbol: body.asset },
-    });
-    if (!asset) {
-      asset = await app.prisma.asset.create({
-        data: { symbol: body.asset, name: body.asset },
+      // 2. Asset validation (reject unknown assets; do not auto-create)
+      const asset = await app.prisma.asset.findUnique({
+        where: { symbol: body.asset },
       });
-    } else if (!asset.isActive) {
-      throw new AppError('ASSET_NOT_ACTIVE', 422, 'Asset is not active or supported');
-    }
+      if (!asset) {
+        throw new AppError('INVALID_ASSET', 400, `Asset ${body.asset} is not supported`);
+      }
+      if (!asset.isActive) {
+        throw new AppError('ASSET_NOT_ACTIVE', 422, 'Asset is not active or supported');
+      }
 
-    // 3. 24-hour daily deposit limit enforcement
-    const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-    const recentDeposits = await app.prisma.deposit.findMany({
-      where: {
-        userId: request.user.sub,
-        asset: body.asset,
-        createdAt: { gte: oneDayAgo },
-      },
-    });
-    const dailyTotal = recentDeposits.reduce((acc, d) => acc + d.amount, 0n);
-    if (dailyTotal + amountBig > devDepositMax) {
-      throw new AppError(
-        'DAILY_DEPOSIT_LIMIT_EXCEEDED',
-        422,
-        `Deposit would exceed 24h daily limit of ${devDepositMax}`
-      );
-    }
+      // 3. Atomic 24-hour daily deposit limit enforcement + Deposit creation
+      const lockKey = `deposit:${request.user.sub}:${body.asset}`;
+      const deposit = await app.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
 
-    // 4. Create Deposit row
-    const deposit = await app.prisma.deposit.create({
-      data: {
-        userId: request.user.sub,
-        asset: body.asset,
-        amount: amountBig,
-      },
-    });
+        const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+        const recentDeposits = await tx.deposit.findMany({
+          where: {
+            userId: request.user.sub,
+            asset: body.asset,
+            createdAt: { gte: oneDayAgo },
+          },
+        });
+        const dailyTotal = recentDeposits.reduce((acc, d) => acc + d.amount, 0n);
+        if (dailyTotal + amountBig > devDepositMax) {
+          throw new AppError(
+            'DAILY_DEPOSIT_LIMIT_EXCEEDED',
+            422,
+            `Deposit would exceed 24h daily limit of ${devDepositMax}`
+          );
+        }
+
+        return tx.deposit.create({
+          data: {
+            userId: request.user.sub,
+            asset: body.asset,
+            amount: amountBig,
+          },
+        });
+      });
 
     const commandId = deposit.id;
     const cmd: Command = {
@@ -491,24 +506,35 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
     const engineReply = await app.engineClient.send(cmd);
 
     if (engineReply.status === 'OK') {
+      const replySeq = BigInt(engineReply.engineSeq || '0');
+      const engineBal = engineReply.balance;
+      const fallbackAvail = engineBal ? BigInt(engineBal.available) : amountBig;
+      const fallbackLocked = engineBal ? BigInt(engineBal.locked) : 0n;
+
       try {
-        const bal = await app.prisma.balance.upsert({
+        await app.prisma.$executeRaw`
+          INSERT INTO "Balance" ("id", "userId", "assetId", "available", "locked", "lastEngineSeq")
+          VALUES (
+            gen_random_uuid()::text,
+            ${request.user.sub},
+            ${asset.id},
+            ${fallbackAvail},
+            ${fallbackLocked},
+            ${replySeq}
+          )
+          ON CONFLICT ("userId", "assetId") DO UPDATE SET
+            "available" = EXCLUDED."available",
+            "locked" = EXCLUDED."locked",
+            "lastEngineSeq" = EXCLUDED."lastEngineSeq"
+          WHERE "Balance"."lastEngineSeq" < EXCLUDED."lastEngineSeq";
+        `;
+
+        const bal = await app.prisma.balance.findUnique({
           where: {
             userId_assetId: {
               userId: request.user.sub,
               assetId: asset.id,
             },
-          },
-          create: {
-            userId: request.user.sub,
-            assetId: asset.id,
-            available: amountBig,
-            locked: 0n,
-            lastEngineSeq: BigInt(engineReply.engineSeq || '0'),
-          },
-          update: {
-            available: { increment: amountBig },
-            lastEngineSeq: BigInt(engineReply.engineSeq || '0'),
           },
         });
 
@@ -523,8 +549,8 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
           },
           balance: {
             asset: body.asset,
-            available: bal.available.toString(),
-            locked: bal.locked.toString(),
+            available: (bal?.available ?? fallbackAvail).toString(),
+            locked: (bal?.locked ?? fallbackLocked).toString(),
           },
         });
       } catch {
@@ -537,7 +563,7 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
             amount: deposit.amount.toString(),
             createdAt: deposit.createdAt,
           },
-          balance: engineReply.balance ?? {
+          balance: engineBal ?? {
             asset: body.asset,
             available: body.amount,
             locked: '0',
@@ -551,7 +577,8 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
       422,
       getRejectMessage(engineReply.code)
     );
-  });
+    });
+  }
 
   // 11. GET /trades: Public recent executed trades
   app.get('/trades', async (request) => {
@@ -1184,7 +1211,7 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
   });
 
   // 24. GET /admin/audit: Recent audit log entries
-  app.get('/admin/audit', { preHandler: [requireRole(Role.ADMIN)] }, async (request) => {
+  app.get('/admin/audit', { preHandler: [requireRole(Role.ADMIN)] }, async () => {
     const logs = await app.prisma.auditLog.findMany({
       orderBy: { createdAt: 'desc' },
       take: 50,
