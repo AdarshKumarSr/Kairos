@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/kairos-logo-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/kairos-logo-light.svg" />
-    <img alt="Kairos" src="docs/kairos-logo-light.svg" width="200" />
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/kairos-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/kairos-logo-light.svg">
+    <img alt="Kairos" src=".github/assets/kairos-logo-light.svg" width="220">
   </picture>
 </p>
 

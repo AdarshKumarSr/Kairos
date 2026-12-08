@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 56" width="200" height="56" role="img" aria-label="Kairos">
+  <text x="32" y="40" font-family="Inter Tight, Inter, system-ui, -apple-system, BlinkMacSystemFont, sans-serif" font-size="40" font-weight="600" letter-spacing="-1.4" fill="#101218">ka</text>
+  <rect x="82.5" y="10" width="2.5" height="34" rx="1.25" fill="#5B3FFF" />
+  <rect x="79" y="18" width="9.5" height="22" rx="2" fill="#5B3FFF" />
+  <text x="94" y="40" font-family="Inter Tight, Inter, system-ui, -apple-system, BlinkMacSystemFont, sans-serif" font-size="40" font-weight="600" letter-spacing="-1.4" fill="#101218">ros</text>
+</svg>
