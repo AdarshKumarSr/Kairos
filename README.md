@@ -1,10 +1,15 @@
-<div align="center">
-  <img src="./docs/kairos-logo.svg" alt="Kairos Logo" width="220" />
-</div>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/kairos-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/kairos-logo-light.svg" />
+    <img alt="Kairos" src="docs/kairos-logo-light.svg" width="200" />
+  </picture>
+</p>
 
-# Kairos
-
-Kairos is an engineering-oriented paper-trading centralized cryptocurrency exchange (CEX) built as a TypeScript monorepo. It combines a single-threaded, deterministic in-memory matching engine with an event-driven microservices architecture, zero-float `BigInt` monetary arithmetic, and a Next.js trading terminal.
+<p align="center">
+  <strong>Deterministic paper-trading centralized cryptocurrency exchange</strong><br />
+  In-memory matching engine, zero-float <code>BigInt</code> arithmetic, event-driven microservices, and a Next.js trading terminal.
+</p>
 
 ---
 
