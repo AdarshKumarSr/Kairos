@@ -79,4 +79,65 @@ describe('apps/web/src/lib/api.ts', () => {
       expect(apiErr.message).toBe('Price must be a multiple of tick size');
     }
   });
+
+  it('calls admin asset, market, and user funding endpoints with expected payloads', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ status: 'ok', assets: [], credits: [], users: [], markets: [] }),
+    });
+    global.fetch = fetchMock;
+    api.setAccessToken('admin-jwt');
+
+    await api.admin.getAssets({ search: 'USD', status: 'ACTIVE' });
+    await api.admin.createAsset({ symbol: 'ETH', name: 'Ethereum', decimals: 8 });
+    await api.admin.activateMarket('ETH_USDT');
+    await api.admin.getUsers({ search: 'adarsh' });
+    await api.admin.creditUserAsset({
+      userId: 'u-1',
+      asset: 'USDT',
+      amount: '1000000000000',
+      reason: 'Demo credit',
+      idempotencyKey: 'idem-1',
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(fetchMock.mock.calls[0]?.[0]).toContain('/api/v1/admin/assets?search=USD&status=ACTIVE');
+    expect(fetchMock.mock.calls[1]?.[0]).toContain('/api/v1/admin/assets');
+    expect(fetchMock.mock.calls[2]?.[0]).toContain('/api/v1/admin/markets/ETH_USDT/activate');
+    expect(fetchMock.mock.calls[3]?.[0]).toContain('/api/v1/admin/users?search=adarsh');
+    expect(fetchMock.mock.calls[4]?.[0]).toContain('/api/v1/admin/funding');
+  });
+
+  it('calls wallet and admin credit-request endpoints with expected payloads', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ status: 'ok', assets: [], creditRequests: [], creditRequest: {}, credit: {}, balance: {} }),
+    });
+    global.fetch = fetchMock;
+    api.setAccessToken('user-jwt');
+
+    await api.wallet.getAssets();
+    await api.wallet.requestCredit({
+      asset: 'USDT',
+      amount: '500000000000',
+      reason: 'Need paper funds for SOL_USDT testing',
+    });
+    await api.wallet.getCreditRequests();
+
+    api.setAccessToken('admin-jwt');
+    await api.admin.getCreditRequests({ status: 'PENDING', search: 'USDT' });
+    await api.admin.approveCreditRequest('req-123', 'Approved for QA');
+    await api.admin.rejectCreditRequest('req-456', 'Duplicate request');
+
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(fetchMock.mock.calls[0]?.[0]).toContain('/api/v1/wallet/assets');
+    expect(fetchMock.mock.calls[1]?.[0]).toContain('/api/v1/wallet/credit-requests');
+    expect(fetchMock.mock.calls[1]?.[1]?.method).toBe('POST');
+    expect(fetchMock.mock.calls[2]?.[0]).toContain('/api/v1/wallet/credit-requests');
+    expect(fetchMock.mock.calls[3]?.[0]).toContain('/api/v1/admin/credit-requests?status=PENDING&search=USDT');
+    expect(fetchMock.mock.calls[4]?.[0]).toContain('/api/v1/admin/credit-requests/req-123/approve');
+    expect(fetchMock.mock.calls[5]?.[0]).toContain('/api/v1/admin/credit-requests/req-456/reject');
+  });
 });

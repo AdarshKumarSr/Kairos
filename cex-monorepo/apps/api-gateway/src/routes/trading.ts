@@ -6,7 +6,6 @@ import { AppError } from '../errors/app-error.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import {
   createMarketSchema,
-  depositSchema,
   depthQuerySchema,
   klinesQuerySchema,
   marketSymbolParamSchema,
@@ -20,6 +19,7 @@ import {
   withdrawalIdParamSchema,
   withdrawSchema,
 } from '../schemas/trading.js';
+import { createCreditRequestSchema } from '../schemas/admin.js';
 
 export function getRejectMessage(code?: RejectCode | string): string {
   switch (code) {
@@ -45,6 +45,31 @@ export function getRejectMessage(code?: RejectCode | string): string {
       return 'Cannot cancel order placed by another user';
     default:
       return 'Order was rejected by matching engine';
+  }
+}
+
+async function syncBalanceFromEngineReply(
+  app: Parameters<FastifyPluginAsync>[0],
+  userId: string,
+  assetId: string,
+  engineReply: { engineSeq?: string | undefined; balance?: { available: string; locked: string } | undefined }
+): Promise<void> {
+  if (!engineReply.balance) return;
+  const replySeq = BigInt(engineReply.engineSeq || '0');
+  const avail = BigInt(engineReply.balance.available);
+  const locked = BigInt(engineReply.balance.locked);
+  try {
+    await app.prisma.$executeRaw`
+      INSERT INTO "Balance" ("id", "userId", "assetId", "available", "locked", "lastEngineSeq")
+      VALUES (gen_random_uuid()::text, ${userId}, ${assetId}, ${avail}, ${locked}, ${replySeq})
+      ON CONFLICT ("userId", "assetId") DO UPDATE SET
+        "available" = EXCLUDED."available",
+        "locked" = EXCLUDED."locked",
+        "lastEngineSeq" = EXCLUDED."lastEngineSeq"
+      WHERE "Balance"."lastEngineSeq" < EXCLUDED."lastEngineSeq";
+    `;
+  } catch {
+    // Non-blocking; db-worker remains authoritative
   }
 }
 
@@ -429,156 +454,14 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
     };
   });
 
-  // 10. POST /wallet/deposit: Simulated deposit with daily cap validation (disabled in production)
-  if (app.gatewayConfig.NODE_ENV !== 'production') {
-    app.post('/wallet/deposit', { preHandler: [requireAuth] }, async (request, reply) => {
-      const body = depositSchema.parse(request.body);
-      const amountBig = BigInt(body.amount);
-      if (amountBig <= 0n) {
-        throw new AppError('INVALID_AMOUNT', 422, 'Deposit amount must be positive');
-      }
-
-      // 1. Single request limit against DEV_DEPOSIT_MAX from validated gatewayConfig
-      const devDepositMax = BigInt(app.gatewayConfig.DEV_DEPOSIT_MAX);
-      if (amountBig > devDepositMax) {
-        throw new AppError(
-          'DEPOSIT_LIMIT_EXCEEDED',
-          422,
-          `Deposit amount exceeds maximum allowed limit of ${devDepositMax}`
-        );
-      }
-
-      // 2. Asset validation (reject unknown assets; do not auto-create)
-      const asset = await app.prisma.asset.findUnique({
-        where: { symbol: body.asset },
-      });
-      if (!asset) {
-        throw new AppError('INVALID_ASSET', 400, `Asset ${body.asset} is not supported`);
-      }
-      if (!asset.isActive) {
-        throw new AppError('ASSET_NOT_ACTIVE', 422, 'Asset is not active or supported');
-      }
-
-      // 3. Atomic 24-hour daily deposit limit enforcement + Deposit creation
-      const lockKey = `deposit:${request.user.sub}:${body.asset}`;
-      const deposit = await app.prisma.$transaction(async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
-
-        const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-        const recentDeposits = await tx.deposit.findMany({
-          where: {
-            userId: request.user.sub,
-            asset: body.asset,
-            createdAt: { gte: oneDayAgo },
-          },
-        });
-        const dailyTotal = recentDeposits.reduce((acc, d) => acc + d.amount, 0n);
-        if (dailyTotal + amountBig > devDepositMax) {
-          throw new AppError(
-            'DAILY_DEPOSIT_LIMIT_EXCEEDED',
-            422,
-            `Deposit would exceed 24h daily limit of ${devDepositMax}`
-          );
-        }
-
-        return tx.deposit.create({
-          data: {
-            userId: request.user.sub,
-            asset: body.asset,
-            amount: amountBig,
-          },
-        });
-      });
-
-    const commandId = deposit.id;
-    const cmd: Command = {
-      commandId,
-      type: 'DEPOSIT',
-      userId: request.user.sub,
-      ts: Date.now(),
-      payload: {
-        asset: body.asset,
-        amount: body.amount,
-        refId: deposit.id,
-      },
-    };
-
-    const engineReply = await app.engineClient.send(cmd);
-
-    if (engineReply.status === 'OK') {
-      const replySeq = BigInt(engineReply.engineSeq || '0');
-      const engineBal = engineReply.balance;
-      const fallbackAvail = engineBal ? BigInt(engineBal.available) : amountBig;
-      const fallbackLocked = engineBal ? BigInt(engineBal.locked) : 0n;
-
-      try {
-        await app.prisma.$executeRaw`
-          INSERT INTO "Balance" ("id", "userId", "assetId", "available", "locked", "lastEngineSeq")
-          VALUES (
-            gen_random_uuid()::text,
-            ${request.user.sub},
-            ${asset.id},
-            ${fallbackAvail},
-            ${fallbackLocked},
-            ${replySeq}
-          )
-          ON CONFLICT ("userId", "assetId") DO UPDATE SET
-            "available" = EXCLUDED."available",
-            "locked" = EXCLUDED."locked",
-            "lastEngineSeq" = EXCLUDED."lastEngineSeq"
-          WHERE "Balance"."lastEngineSeq" < EXCLUDED."lastEngineSeq";
-        `;
-
-        const bal = await app.prisma.balance.findUnique({
-          where: {
-            userId_assetId: {
-              userId: request.user.sub,
-              assetId: asset.id,
-            },
-          },
-        });
-
-        return reply.code(200).send({
-          status: 'ok',
-          deposit: {
-            id: deposit.id,
-            userId: deposit.userId,
-            asset: deposit.asset,
-            amount: deposit.amount.toString(),
-            createdAt: deposit.createdAt,
-          },
-          balance: {
-            asset: body.asset,
-            available: (bal?.available ?? fallbackAvail).toString(),
-            locked: (bal?.locked ?? fallbackLocked).toString(),
-          },
-        });
-      } catch {
-        return reply.code(200).send({
-          status: 'ok',
-          deposit: {
-            id: deposit.id,
-            userId: deposit.userId,
-            asset: deposit.asset,
-            amount: deposit.amount.toString(),
-            createdAt: deposit.createdAt,
-          },
-          balance: engineBal ?? {
-            asset: body.asset,
-            available: body.amount,
-            locked: '0',
-          },
-        });
-      }
-    }
-
+  // 10. POST /wallet/deposit: Disabled — demo assets are distributed centrally by administrators via /admin/funding
+  app.post('/wallet/deposit', { preHandler: [requireAuth] }, async () => {
     throw new AppError(
-      engineReply.code ?? 'DEPOSIT_FAILED',
-      422,
-      getRejectMessage(engineReply.code)
+      'SELF_DEPOSIT_DISABLED',
+      403,
+      'Self-service deposits are disabled. Demo assets are distributed by administrators.'
     );
-    });
-  }
+  });
 
   // 11. GET /trades: Public recent executed trades
   app.get('/trades', async (request) => {
@@ -737,6 +620,7 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
 
     const engineReply = await app.engineClient.send(cmd);
     if (engineReply.status === 'OK') {
+      await syncBalanceFromEngineReply(app, request.user.sub, asset.id, engineReply);
       return reply.code(200).send({
         status: 'ok',
         withdrawal: {
@@ -764,11 +648,16 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
     );
   });
 
-  // 15. GET /wallet/history: Deposit and withdrawal history
+  // 15. GET /wallet/history: Deposit, admin credit, and withdrawal history
   app.get('/wallet/history', { preHandler: [requireAuth] }, async (request) => {
-    const [deposits, withdrawals] = await Promise.all([
+    const [deposits, adminCredits, withdrawals] = await Promise.all([
       app.prisma.deposit.findMany({
         where: { userId: request.user.sub },
+        orderBy: { createdAt: 'desc' },
+        take: 50,
+      }),
+      app.prisma.adminCredit.findMany({
+        where: { userId: request.user.sub, status: 'COMPLETED' },
         orderBy: { createdAt: 'desc' },
         take: 50,
       }),
@@ -787,6 +676,14 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
         amount: d.amount.toString(),
         createdAt: d.createdAt,
       })),
+      adminCredits: adminCredits.map((c) => ({
+        id: c.id,
+        userId: c.userId,
+        asset: c.asset,
+        amount: c.amount.toString(),
+        reason: c.reason,
+        createdAt: c.createdAt,
+      })),
       withdrawals: withdrawals.map((w) => ({
         id: w.id,
         userId: w.userId,
@@ -799,6 +696,128 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
     };
   });
 
+  // 15a. GET /wallet/assets: List active assets eligible for wallet operations / credit requests
+  app.get('/wallet/assets', { preHandler: [requireAuth] }, async () => {
+    const assets = await app.prisma.asset.findMany({
+      where: { status: 'ACTIVE', isActive: true },
+      orderBy: { symbol: 'asc' },
+      select: {
+        id: true,
+        symbol: true,
+        name: true,
+        decimals: true,
+        description: true,
+        status: true,
+      },
+    });
+    return { assets };
+  });
+
+  // 15b. GET /wallet/credit-requests: List current user's credit requests
+  app.get('/wallet/credit-requests', { preHandler: [requireAuth] }, async (request) => {
+    const requests = await app.prisma.creditRequest.findMany({
+      where: { userId: request.user.sub },
+      orderBy: { createdAt: 'desc' },
+      take: 50,
+    });
+
+    return {
+      creditRequests: requests.map((r) => ({
+        id: r.id,
+        userId: r.userId,
+        assetId: r.assetId,
+        asset: r.asset,
+        amount: r.amount.toString(),
+        reason: r.reason,
+        status: r.status,
+        adminNote: r.adminNote,
+        adminCreditId: r.adminCreditId,
+        createdAt: r.createdAt.toISOString(),
+        updatedAt: r.updatedAt.toISOString(),
+        decidedAt: r.decidedAt?.toISOString() ?? null,
+      })),
+    };
+  });
+
+  // 15c. POST /wallet/credit-requests: Submit a demo asset credit request (does NOT change balance)
+  app.post('/wallet/credit-requests', { preHandler: [requireAuth] }, async (request, reply) => {
+    const body = createCreditRequestSchema.parse(request.body);
+    const userId = request.user.sub; // Derived strictly from authenticated JWT
+    const amountBig = BigInt(body.amount);
+
+    const [user, asset] = await Promise.all([
+      app.prisma.user.findUnique({
+        where: { id: userId },
+        select: { id: true, isActive: true },
+      }),
+      app.prisma.asset.findUnique({ where: { symbol: body.asset } }),
+    ]);
+
+    if (!user || !user.isActive) {
+      throw new AppError('USER_INACTIVE', 403, 'User account is inactive');
+    }
+    if (!asset) {
+      throw new AppError('INVALID_ASSET', 400, `Asset ${body.asset} does not exist`);
+    }
+    if (asset.status !== 'ACTIVE' || !asset.isActive) {
+      throw new AppError('ASSET_NOT_ACTIVE', 422, `Asset ${body.asset} is not active`);
+    }
+
+    if (asset.decimals < 8) {
+      const minStep = 10n ** BigInt(8 - asset.decimals);
+      if (amountBig % minStep !== 0n) {
+        throw new AppError(
+          'INVALID_PRECISION',
+          422,
+          `Amount exceeds maximum supported decimal precision (${asset.decimals} decimals) for ${asset.symbol}`
+        );
+      }
+    }
+
+    const creditRequest = await app.prisma.creditRequest.create({
+      data: {
+        userId: user.id,
+        assetId: asset.id,
+        asset: asset.symbol,
+        amount: amountBig,
+        reason: body.reason,
+        status: 'PENDING',
+      },
+    });
+
+    await app.prisma.auditLog.create({
+      data: {
+        actorId: user.id,
+        action: 'CREATE_CREDIT_REQUEST',
+        meta: {
+          targetType: 'CREDIT_REQUEST',
+          targetId: creditRequest.id,
+          asset: asset.symbol,
+          amount: amountBig.toString(),
+          reason: body.reason,
+        },
+      },
+    });
+
+    return reply.code(201).send({
+      status: 'ok',
+      creditRequest: {
+        id: creditRequest.id,
+        userId: creditRequest.userId,
+        assetId: creditRequest.assetId,
+        asset: creditRequest.asset,
+        amount: creditRequest.amount.toString(),
+        reason: creditRequest.reason,
+        status: creditRequest.status,
+        adminNote: creditRequest.adminNote,
+        adminCreditId: creditRequest.adminCreditId,
+        createdAt: creditRequest.createdAt.toISOString(),
+        updatedAt: creditRequest.updatedAt.toISOString(),
+        decidedAt: null,
+      },
+    });
+  });
+
   // ==========================================
   // Admin Operations (Role.ADMIN required)
   // ==========================================
@@ -807,56 +826,133 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
   app.post('/admin/markets', { preHandler: [requireRole(Role.ADMIN)] }, async (request, reply) => {
     const body = createMarketSchema.parse(request.body);
 
-    const existing = await app.prisma.market.findUnique({
-      where: { symbol: body.symbol },
-    });
-    if (existing) {
-      throw new AppError('MARKET_ALREADY_EXISTS', 422, `Market ${body.symbol} already exists`);
+    if (body.baseAsset === body.quoteAsset) {
+      throw new AppError('INVALID_PAIR', 422, 'Base asset and quote asset cannot be identical');
     }
 
-    const market = await app.prisma.market.create({
+    const tickSize = BigInt(body.tickSize);
+    const lotSize = BigInt(body.lotSize);
+    const minNotional = BigInt(body.minNotional);
+    const minQty = body.minQty ? BigInt(body.minQty) : null;
+    const maxQty = body.maxQty ? BigInt(body.maxQty) : null;
+
+    if (tickSize <= 0n || lotSize <= 0n) {
+      throw new AppError('INVALID_MARKET_PARAMS', 422, 'tickSize and lotSize must be greater than zero');
+    }
+    if (minQty !== null && minQty <= 0n) {
+      throw new AppError('INVALID_MARKET_PARAMS', 422, 'minQty must be greater than zero');
+    }
+    if (maxQty !== null && maxQty <= 0n) {
+      throw new AppError('INVALID_MARKET_PARAMS', 422, 'maxQty must be greater than zero');
+    }
+    if (minQty !== null && maxQty !== null && maxQty < minQty) {
+      throw new AppError('INVALID_MARKET_PARAMS', 422, 'maxQty cannot be less than minQty');
+    }
+
+    const [base, quote, existingSymbol, existingPair] = await Promise.all([
+      app.prisma.asset.findUnique({ where: { symbol: body.baseAsset } }),
+      app.prisma.asset.findUnique({ where: { symbol: body.quoteAsset } }),
+      app.prisma.market.findUnique({ where: { symbol: body.symbol } }),
+      app.prisma.market.findFirst({
+        where: { baseAsset: body.baseAsset, quoteAsset: body.quoteAsset },
+      }),
+    ]);
+
+    if (!base || !quote) {
+      throw new AppError(
+        'INVALID_ASSET',
+        400,
+        `Both baseAsset (${body.baseAsset}) and quoteAsset (${body.quoteAsset}) must exist`
+      );
+    }
+    if (body.status === 'ACTIVE' && (base.status !== 'ACTIVE' || quote.status !== 'ACTIVE')) {
+      throw new AppError(
+        'ASSET_NOT_ACTIVE',
+        422,
+        `Both ${body.baseAsset} and ${body.quoteAsset} must be ACTIVE to create an ACTIVE market`
+      );
+    }
+    if (existingSymbol || existingPair) {
+      throw new AppError('MARKET_ALREADY_EXISTS', 422, `Market ${body.symbol} (${body.baseAsset}/${body.quoteAsset}) already exists`);
+    }
+
+    const targetStatus = body.status === 'DRAFT' ? MarketStatus.DRAFT : MarketStatus.ACTIVE;
+    const marketCfg = {
+      symbol: body.symbol,
+      baseAsset: body.baseAsset,
+      quoteAsset: body.quoteAsset,
+      tickSize: tickSize.toString(),
+      lotSize: lotSize.toString(),
+      minQty: minQty?.toString(),
+      maxQty: maxQty?.toString(),
+      minNotional: minNotional.toString(),
+      makerFeeBps: body.makerFeeBps,
+      takerFeeBps: body.takerFeeBps,
+      version: 1,
+      status: targetStatus,
+    };
+
+    // Sync with engine before persisting ACTIVE status so failed sync never leaves a fake ACTIVE market
+    try {
+      const engineReply = await app.engineClient.send({
+        commandId: randomUUID(),
+        type: 'MARKET_CONFIG',
+        ts: Date.now(),
+        payload: {
+          symbol: marketCfg.symbol,
+          baseAsset: marketCfg.baseAsset,
+          quoteAsset: marketCfg.quoteAsset,
+          tickSize: marketCfg.tickSize,
+          lotSize: marketCfg.lotSize,
+          ...(marketCfg.minQty ? { minQty: marketCfg.minQty } : {}),
+          ...(marketCfg.maxQty ? { maxQty: marketCfg.maxQty } : {}),
+          minNotional: marketCfg.minNotional,
+          makerFeeBps: marketCfg.makerFeeBps.toString(),
+          takerFeeBps: marketCfg.takerFeeBps.toString(),
+          version: '1',
+          status: targetStatus,
+        },
+      });
+      if (engineReply.status !== 'OK') {
+        throw new Error(`Engine rejected MARKET_CONFIG: ${engineReply.code ?? 'REJECTED'}`);
+      }
+    } catch (err) {
+      await app.prisma.auditLog.create({
+        data: {
+          actorId: request.user.sub,
+          action: 'CREATE_MARKET_FAILED',
+          meta: {
+            targetType: 'MARKET',
+            targetId: body.symbol,
+            error: err instanceof Error ? err.message : 'Engine sync failed',
+          },
+        },
+      });
+      throw new AppError(
+        'ENGINE_SYNC_FAILED',
+        503,
+        `Failed to synchronize new market ${body.symbol} with matching engine`
+      );
+    }
+
+    await app.prisma.market.create({
       data: {
         symbol: body.symbol,
         baseAsset: body.baseAsset,
         quoteAsset: body.quoteAsset,
-        tickSize: BigInt(body.tickSize),
-        lotSize: BigInt(body.lotSize),
-        minNotional: BigInt(body.minNotional),
+        tickSize,
+        lotSize,
+        minQty,
+        maxQty,
+        minNotional,
         makerFeeBps: body.makerFeeBps,
         takerFeeBps: body.takerFeeBps,
-        status: MarketStatus.ACTIVE,
+        version: 1,
+        status: targetStatus,
       },
     });
-
-    const marketCfg = {
-      symbol: market.symbol,
-      baseAsset: market.baseAsset,
-      quoteAsset: market.quoteAsset,
-      tickSize: market.tickSize.toString(),
-      lotSize: market.lotSize.toString(),
-      minNotional: market.minNotional.toString(),
-      makerFeeBps: market.makerFeeBps,
-      takerFeeBps: market.takerFeeBps,
-      status: MarketStatus.ACTIVE,
-    };
 
     app.marketConfigCache.set(marketCfg);
-    await app.engineClient.send({
-      commandId: randomUUID(),
-      type: 'MARKET_CONFIG',
-      ts: Date.now(),
-      payload: {
-        symbol: marketCfg.symbol,
-        baseAsset: marketCfg.baseAsset,
-        quoteAsset: marketCfg.quoteAsset,
-        tickSize: marketCfg.tickSize,
-        lotSize: marketCfg.lotSize,
-        minNotional: marketCfg.minNotional,
-        makerFeeBps: marketCfg.makerFeeBps.toString(),
-        takerFeeBps: marketCfg.takerFeeBps.toString(),
-        status: marketCfg.status,
-      },
-    });
 
     await app.prisma.auditLog.create({
       data: {
@@ -864,7 +960,7 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
         action: 'CREATE_MARKET',
         meta: {
           targetType: 'MARKET',
-          targetId: market.symbol,
+          targetId: body.symbol,
           before: null,
           after: marketCfg,
         },
@@ -885,58 +981,106 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
     if (!existing) {
       throw new AppError('MARKET_NOT_FOUND', 404, `Market ${params.symbol} not found`);
     }
+    if (existing.status === MarketStatus.RETIRED || existing.status === MarketStatus.DELISTED) {
+      throw new AppError('MARKET_RETIRED', 422, `Retired market ${params.symbol} cannot be modified`);
+    }
+
+    const nextTick = body.tickSize ? BigInt(body.tickSize) : existing.tickSize;
+    const nextLot = body.lotSize ? BigInt(body.lotSize) : existing.lotSize;
+    const nextMinQty = body.minQty === null ? null : body.minQty ? BigInt(body.minQty) : existing.minQty;
+    const nextMaxQty = body.maxQty === null ? null : body.maxQty ? BigInt(body.maxQty) : existing.maxQty;
+    const nextMinNotional = body.minNotional ? BigInt(body.minNotional) : existing.minNotional;
+    const nextMakerFee = body.makerFeeBps ?? existing.makerFeeBps;
+    const nextTakerFee = body.takerFeeBps ?? existing.takerFeeBps;
+
+    if (nextTick <= 0n || nextLot <= 0n) {
+      throw new AppError('INVALID_MARKET_PARAMS', 422, 'tickSize and lotSize must be greater than zero');
+    }
+    if (nextMinQty !== null && nextMinQty <= 0n) {
+      throw new AppError('INVALID_MARKET_PARAMS', 422, 'minQty must be greater than zero');
+    }
+    if (nextMaxQty !== null && nextMaxQty <= 0n) {
+      throw new AppError('INVALID_MARKET_PARAMS', 422, 'maxQty must be greater than zero');
+    }
+    if (nextMinQty !== null && nextMaxQty !== null && nextMaxQty < nextMinQty) {
+      throw new AppError('INVALID_MARKET_PARAMS', 422, 'maxQty cannot be less than minQty');
+    }
 
     const beforeCfg = {
       symbol: existing.symbol,
       tickSize: existing.tickSize.toString(),
       lotSize: existing.lotSize.toString(),
+      minQty: existing.minQty?.toString(),
+      maxQty: existing.maxQty?.toString(),
       minNotional: existing.minNotional.toString(),
       makerFeeBps: existing.makerFeeBps,
       takerFeeBps: existing.takerFeeBps,
+      version: existing.version,
       status: existing.status as MarketStatus,
     };
 
-    const data: Record<string, unknown> = {};
-    if (body.tickSize) data.tickSize = BigInt(body.tickSize);
-    if (body.lotSize) data.lotSize = BigInt(body.lotSize);
-    if (body.minNotional) data.minNotional = BigInt(body.minNotional);
-    if (body.makerFeeBps !== undefined) data.makerFeeBps = body.makerFeeBps;
-    if (body.takerFeeBps !== undefined) data.takerFeeBps = body.takerFeeBps;
-
-    const updated = await app.prisma.market.update({
-      where: { symbol: params.symbol },
-      data,
-    });
-
+    const nextVersion = existing.version + 1;
     const afterCfg = {
-      symbol: updated.symbol,
-      baseAsset: updated.baseAsset,
-      quoteAsset: updated.quoteAsset,
-      tickSize: updated.tickSize.toString(),
-      lotSize: updated.lotSize.toString(),
-      minNotional: updated.minNotional.toString(),
-      makerFeeBps: updated.makerFeeBps,
-      takerFeeBps: updated.takerFeeBps,
-      status: updated.status as MarketStatus,
+      symbol: existing.symbol,
+      baseAsset: existing.baseAsset,
+      quoteAsset: existing.quoteAsset,
+      tickSize: nextTick.toString(),
+      lotSize: nextLot.toString(),
+      minQty: nextMinQty?.toString(),
+      maxQty: nextMaxQty?.toString(),
+      minNotional: nextMinNotional.toString(),
+      makerFeeBps: nextMakerFee,
+      takerFeeBps: nextTakerFee,
+      version: nextVersion,
+      status: existing.status as MarketStatus,
     };
 
-    app.marketConfigCache.set(afterCfg);
-    await app.engineClient.send({
-      commandId: randomUUID(),
-      type: 'MARKET_CONFIG',
-      ts: Date.now(),
-      payload: {
-        symbol: afterCfg.symbol,
-        baseAsset: afterCfg.baseAsset,
-        quoteAsset: afterCfg.quoteAsset,
-        tickSize: afterCfg.tickSize,
-        lotSize: afterCfg.lotSize,
-        minNotional: afterCfg.minNotional,
-        makerFeeBps: afterCfg.makerFeeBps.toString(),
-        takerFeeBps: afterCfg.takerFeeBps.toString(),
-        status: afterCfg.status,
+    try {
+      const engineReply = await app.engineClient.send({
+        commandId: randomUUID(),
+        type: 'MARKET_CONFIG',
+        ts: Date.now(),
+        payload: {
+          symbol: afterCfg.symbol,
+          baseAsset: afterCfg.baseAsset,
+          quoteAsset: afterCfg.quoteAsset,
+          tickSize: afterCfg.tickSize,
+          lotSize: afterCfg.lotSize,
+          ...(afterCfg.minQty ? { minQty: afterCfg.minQty } : {}),
+          ...(afterCfg.maxQty ? { maxQty: afterCfg.maxQty } : {}),
+          minNotional: afterCfg.minNotional,
+          makerFeeBps: afterCfg.makerFeeBps.toString(),
+          takerFeeBps: afterCfg.takerFeeBps.toString(),
+          version: nextVersion.toString(),
+          status: afterCfg.status,
+        },
+      });
+      if (engineReply.status !== 'OK') {
+        throw new Error(`Engine rejected MARKET_CONFIG update: ${engineReply.code ?? 'REJECTED'}`);
+      }
+    } catch {
+      throw new AppError(
+        'ENGINE_SYNC_FAILED',
+        503,
+        `Failed to synchronize market ${params.symbol} update with matching engine`
+      );
+    }
+
+    await app.prisma.market.update({
+      where: { symbol: params.symbol },
+      data: {
+        tickSize: nextTick,
+        lotSize: nextLot,
+        minQty: nextMinQty,
+        maxQty: nextMaxQty,
+        minNotional: nextMinNotional,
+        makerFeeBps: nextMakerFee,
+        takerFeeBps: nextTakerFee,
+        version: nextVersion,
       },
     });
+
+    app.marketConfigCache.set(afterCfg);
 
     await app.prisma.auditLog.create({
       data: {
@@ -944,7 +1088,7 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
         action: 'UPDATE_MARKET',
         meta: {
           targetType: 'MARKET',
-          targetId: updated.symbol,
+          targetId: existing.symbol,
           before: beforeCfg,
           after: afterCfg,
         },
@@ -964,23 +1108,36 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
       throw new AppError('MARKET_NOT_FOUND', 404, `Market ${params.symbol} not found`);
     }
 
+    const nextVersion = existing.version + 1;
+    try {
+      const engineReply = await app.engineClient.send({
+        commandId: randomUUID(),
+        type: 'HALT_MARKET',
+        ts: Date.now(),
+        payload: { market: params.symbol, version: nextVersion.toString() },
+      });
+      if (engineReply.status !== 'OK') {
+        throw new Error(`Engine rejected HALT_MARKET: ${engineReply.code ?? 'REJECTED'}`);
+      }
+    } catch {
+      throw new AppError(
+        'ENGINE_SYNC_FAILED',
+        503,
+        `Failed to halt market ${params.symbol} in matching engine`
+      );
+    }
+
     await app.prisma.market.update({
       where: { symbol: params.symbol },
-      data: { status: MarketStatus.HALTED },
+      data: { status: MarketStatus.HALTED, version: nextVersion },
     });
 
     const cached = app.marketConfigCache.get(params.symbol);
     if (cached) {
       cached.status = MarketStatus.HALTED;
+      cached.version = nextVersion;
       app.marketConfigCache.set(cached);
     }
-
-    await app.engineClient.send({
-      commandId: randomUUID(),
-      type: 'HALT_MARKET',
-      ts: Date.now(),
-      payload: { market: params.symbol },
-    });
 
     await app.prisma.auditLog.create({
       data: {
@@ -989,8 +1146,8 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
         meta: {
           targetType: 'MARKET',
           targetId: params.symbol,
-          before: { status: existing.status },
-          after: { status: MarketStatus.HALTED },
+          before: { status: existing.status, version: existing.version },
+          after: { status: MarketStatus.HALTED, version: nextVersion },
         },
       },
     });
@@ -1007,24 +1164,40 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
     if (!existing) {
       throw new AppError('MARKET_NOT_FOUND', 404, `Market ${params.symbol} not found`);
     }
+    if (existing.status === MarketStatus.RETIRED || existing.status === MarketStatus.DELISTED) {
+      throw new AppError('MARKET_RETIRED', 422, `Retired market ${params.symbol} cannot be resumed`);
+    }
+
+    const nextVersion = existing.version + 1;
+    try {
+      const engineReply = await app.engineClient.send({
+        commandId: randomUUID(),
+        type: 'RESUME_MARKET',
+        ts: Date.now(),
+        payload: { market: params.symbol, version: nextVersion.toString() },
+      });
+      if (engineReply.status !== 'OK') {
+        throw new Error(`Engine rejected RESUME_MARKET: ${engineReply.code ?? 'REJECTED'}`);
+      }
+    } catch {
+      throw new AppError(
+        'ENGINE_SYNC_FAILED',
+        503,
+        `Failed to resume market ${params.symbol} in matching engine`
+      );
+    }
 
     await app.prisma.market.update({
       where: { symbol: params.symbol },
-      data: { status: MarketStatus.ACTIVE },
+      data: { status: MarketStatus.ACTIVE, version: nextVersion },
     });
 
     const cached = app.marketConfigCache.get(params.symbol);
     if (cached) {
       cached.status = MarketStatus.ACTIVE;
+      cached.version = nextVersion;
       app.marketConfigCache.set(cached);
     }
-
-    await app.engineClient.send({
-      commandId: randomUUID(),
-      type: 'RESUME_MARKET',
-      ts: Date.now(),
-      payload: { market: params.symbol },
-    });
 
     await app.prisma.auditLog.create({
       data: {
@@ -1033,8 +1206,8 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
         meta: {
           targetType: 'MARKET',
           targetId: params.symbol,
-          before: { status: existing.status },
-          after: { status: MarketStatus.ACTIVE },
+          before: { status: existing.status, version: existing.version },
+          after: { status: MarketStatus.ACTIVE, version: nextVersion },
         },
       },
     });
@@ -1061,6 +1234,18 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
       ts: Date.now(),
       payload: { withdrawalId: params.id },
     });
+    if (engineReply.status !== 'OK') {
+      throw new AppError(
+        engineReply.code ?? 'WITHDRAWAL_NOT_FOUND',
+        422,
+        'Pending withdrawal lock not found in matching engine'
+      );
+    }
+
+    const assetRecord = await app.prisma.asset.findUnique({ where: { symbol: withdrawal.asset } });
+    if (assetRecord) {
+      await syncBalanceFromEngineReply(app, withdrawal.userId, assetRecord.id, engineReply);
+    }
 
     const updated = await app.prisma.withdrawal.update({
       where: { id: params.id },
@@ -1113,6 +1298,18 @@ export const tradingRoutes: FastifyPluginAsync = async (app) => {
       ts: Date.now(),
       payload: { withdrawalId: params.id },
     });
+    if (engineReply.status !== 'OK') {
+      throw new AppError(
+        engineReply.code ?? 'WITHDRAWAL_NOT_FOUND',
+        422,
+        'Pending withdrawal lock not found in matching engine'
+      );
+    }
+
+    const assetRecord = await app.prisma.asset.findUnique({ where: { symbol: withdrawal.asset } });
+    if (assetRecord) {
+      await syncBalanceFromEngineReply(app, withdrawal.userId, assetRecord.id, engineReply);
+    }
 
     const updated = await app.prisma.withdrawal.update({
       where: { id: params.id },

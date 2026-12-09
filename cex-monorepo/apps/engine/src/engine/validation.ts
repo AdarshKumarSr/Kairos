@@ -216,6 +216,24 @@ export function validatePlaceOrder(
         },
       };
     }
+    if (market.config.minQty !== undefined && market.config.minQty > 0n && parsedQty < market.config.minQty) {
+      return {
+        success: false,
+        failure: {
+          code: RejectCode.INVALID_LOT,
+          reason: `Quantity (${parsedQty}) is below minQty (${market.config.minQty})`,
+        },
+      };
+    }
+    if (market.config.maxQty !== undefined && market.config.maxQty > 0n && parsedQty > market.config.maxQty) {
+      return {
+        success: false,
+        failure: {
+          code: RejectCode.INVALID_LOT,
+          reason: `Quantity (${parsedQty}) exceeds maxQty (${market.config.maxQty})`,
+        },
+      };
+    }
     quantity = parsedQty;
 
     // Notional check for LIMIT: (price * quantity) / SCALE >= minNotional
@@ -270,6 +288,24 @@ export function validatePlaceOrder(
           failure: {
             code: RejectCode.INVALID_LOT,
             reason: `Quantity is not a multiple of lot size (${market.config.lotSize})`,
+          },
+        };
+      }
+      if (market.config.minQty !== undefined && market.config.minQty > 0n && parsedQty < market.config.minQty) {
+        return {
+          success: false,
+          failure: {
+            code: RejectCode.INVALID_LOT,
+            reason: `Quantity (${parsedQty}) is below minQty (${market.config.minQty})`,
+          },
+        };
+      }
+      if (market.config.maxQty !== undefined && market.config.maxQty > 0n && parsedQty > market.config.maxQty) {
+        return {
+          success: false,
+          failure: {
+            code: RejectCode.INVALID_LOT,
+            reason: `Quantity (${parsedQty}) exceeds maxQty (${market.config.maxQty})`,
           },
         };
       }

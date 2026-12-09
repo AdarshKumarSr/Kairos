@@ -24,9 +24,12 @@ export interface ParsedMarketConfig {
   quoteAsset: string;
   tickSize: bigint;
   lotSize: bigint;
+  minQty?: bigint | undefined;
+  maxQty?: bigint | undefined;
   minNotional: bigint;
   makerFeeBps: number;
   takerFeeBps: number;
+  version?: number | undefined;
   status: MarketStatus;
 }
 

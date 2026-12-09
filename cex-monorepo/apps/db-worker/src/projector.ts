@@ -4,11 +4,13 @@ import type { ProjectedBatchSummary } from './types.js';
 
 export function mapToLedgerReason(
   rawReason: string
-): 'DEPOSIT' | 'WITHDRAWAL' | 'TRADE' | 'FEE' | 'LOCK' | 'UNLOCK' | 'ADJUSTMENT' {
+): 'DEPOSIT' | 'WITHDRAWAL' | 'TRADE' | 'FEE' | 'LOCK' | 'UNLOCK' | 'ADJUSTMENT' | 'ADMIN_CREDIT' {
   const upper = rawReason.toUpperCase();
   switch (upper) {
     case 'DEPOSIT':
       return 'DEPOSIT';
+    case 'ADMIN_CREDIT':
+      return 'ADMIN_CREDIT';
     case 'WITHDRAWAL':
       return 'WITHDRAWAL';
     case 'TRADE':
@@ -290,7 +292,8 @@ export class EventProjector {
           mappedReason === 'TRADE' ||
           mappedReason === 'FEE' ||
           mappedReason === 'DEPOSIT' ||
-          mappedReason === 'WITHDRAWAL';
+          mappedReason === 'WITHDRAWAL' ||
+          mappedReason === 'ADMIN_CREDIT';
         const rawDelta =
           d.delta !== undefined && d.delta !== null && String(d.delta).trim() !== ''
             ? String(d.delta).trim()

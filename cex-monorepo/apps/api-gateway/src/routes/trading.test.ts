@@ -363,7 +363,7 @@ describe('Phase 9: API Gateway Trading Routes', () => {
         engineClient: client,
       });
 
-      // Ensure user exists in Postgres so foreign key relations succeed
+      // Ensure user & admin exist in Postgres so foreign key relations succeed
       await app.prisma.user.upsert({
         where: { id: userId },
         create: {
@@ -374,14 +374,26 @@ describe('Phase 9: API Gateway Trading Routes', () => {
         },
         update: {},
       });
+      await app.prisma.user.upsert({
+        where: { id: `${userId}-admin` },
+        create: {
+          id: `${userId}-admin`,
+          email: `${userId}-admin@test.com`,
+          passwordHash: 'test-hash',
+          role: 'ADMIN',
+        },
+        update: { role: 'ADMIN' },
+      });
 
       token = app.jwt.sign({ sub: userId, role: 'USER' });
     });
 
     afterAll(async () => {
+      await app.prisma.auditLog.deleteMany({ where: { actorId: `${userId}-admin` } }).catch(() => {});
+      await app.prisma.adminCredit.deleteMany({ where: { userId } }).catch(() => {});
       await app.prisma.order.deleteMany({ where: { userId } }).catch(() => {});
       await app.prisma.balance.deleteMany({ where: { userId } }).catch(() => {});
-      await app.prisma.user.delete({ where: { id: userId } }).catch(() => {});
+      await app.prisma.user.deleteMany({ where: { id: { in: [userId, `${userId}-admin`] } } }).catch(() => {});
 
       await app.close();
       await client.close();
@@ -390,16 +402,23 @@ describe('Phase 9: API Gateway Trading Routes', () => {
     });
 
     it(
-      'End-to-End: deposit -> place order -> check open orders -> cancel -> verify unlock',
+      'End-to-End: admin credit -> place order -> check open orders -> cancel -> verify unlock',
       async () => {
-      // Step A: Deposit 1,000 USDT (1000 * 1e8 = 100_000_000_000n)
+      const e2eAdminToken = app.jwt.sign({ sub: `${userId}-admin`, role: 'ADMIN' });
+      // Step A: Admin credits 1,000 USDT (1000 * 1e8 = 100_000_000_000n)
       const depRes = await app.inject({
         method: 'POST',
-        url: '/api/v1/wallet/deposit',
-        headers: { authorization: `Bearer ${token}` },
-        payload: { asset: 'USDT', amount: '100000000000' },
+        url: '/api/v1/admin/funding',
+        headers: { authorization: `Bearer ${e2eAdminToken}` },
+        payload: {
+          userId,
+          asset: 'USDT',
+          amount: '100000000000',
+          reason: 'E2E trading lifecycle seed',
+          idempotencyKey: `e2e-fund-${Date.now()}`,
+        },
       });
-      expect(depRes.statusCode).toBe(200);
+      expect(depRes.statusCode).toBe(201);
       const depBody = JSON.parse(depRes.payload);
       expect(depBody.balance.available).toBe('100000000000');
 
@@ -646,17 +665,33 @@ describe('Phase 9: API Gateway Trading Routes', () => {
       adminToken = app.jwt.sign({ sub: adminUserId, role: 'ADMIN' });
       trader2Token = app.jwt.sign({ sub: trader2Id, role: 'USER' });
 
-      await app.prisma.auditLog.deleteMany({}).catch(() => {});
+      await app.prisma.auditLog.deleteMany({
+        where: { actorId: { in: [normalUserId, adminUserId, trader2Id] } },
+      }).catch(() => {});
     });
 
     afterAll(async () => {
-      await app.prisma.auditLog.deleteMany({}).catch(() => {});
-      await app.prisma.deposit.deleteMany({}).catch(() => {});
-      await app.prisma.withdrawal.deleteMany({}).catch(() => {});
-      await app.prisma.order.deleteMany({}).catch(() => {});
-      await app.prisma.balance.deleteMany({}).catch(() => {});
+      const testUserIds = [normalUserId, adminUserId, trader2Id];
+      await app.prisma.auditLog.deleteMany({
+        where: { actorId: { in: testUserIds } },
+      }).catch(() => {});
+      await app.prisma.deposit.deleteMany({
+        where: { userId: { in: testUserIds } },
+      }).catch(() => {});
+      await app.prisma.adminCredit.deleteMany({
+        where: { userId: { in: testUserIds } },
+      }).catch(() => {});
+      await app.prisma.withdrawal.deleteMany({
+        where: { userId: { in: testUserIds } },
+      }).catch(() => {});
+      await app.prisma.order.deleteMany({
+        where: { userId: { in: testUserIds } },
+      }).catch(() => {});
+      await app.prisma.balance.deleteMany({
+        where: { userId: { in: testUserIds } },
+      }).catch(() => {});
       await app.prisma.user.deleteMany({
-        where: { id: { in: [normalUserId, adminUserId, trader2Id] } },
+        where: { id: { in: testUserIds } },
       }).catch(() => {});
 
       await app.close();
@@ -665,40 +700,35 @@ describe('Phase 9: API Gateway Trading Routes', () => {
       await redis.del(streamCmd, streamRep, streamEvt);
     });
 
-    it('1. Daily deposit cap & single request limit (DEV_DEPOSIT_MAX)', async () => {
-      // DEV_DEPOSIT_MAX = 1,000 USDT (100,000,000,000 scaled)
-      // A. Single deposit exceeding 1,000 USDT fails with 422
-      const overRes = await app.inject({
+    it('1. Self-service deposit is blocked (403) while admin funding credits user balance', async () => {
+      // A. Ordinary user cannot self-deposit
+      const selfDepRes = await app.inject({
         method: 'POST',
         url: '/api/v1/wallet/deposit',
         headers: { authorization: `Bearer ${normalToken}` },
-        payload: { asset: 'USDT', amount: '200000000000' }, // 2,000 USDT
+        payload: { asset: 'USDT', amount: '60000000000' },
       });
-      expect(overRes.statusCode).toBe(422);
-      expect(JSON.parse(overRes.payload).error.code).toBe('DEPOSIT_LIMIT_EXCEEDED');
+      expect(selfDepRes.statusCode).toBe(403);
+      expect(JSON.parse(selfDepRes.payload).error.code).toBe('SELF_DEPOSIT_DISABLED');
 
-      // B. Deposit 600 USDT succeeds
+      // B. Admin credits 600 USDT via /admin/funding
       const dep1Res = await app.inject({
         method: 'POST',
-        url: '/api/v1/wallet/deposit',
-        headers: { authorization: `Bearer ${normalToken}` },
-        payload: { asset: 'USDT', amount: '60000000000' }, // 600 USDT
+        url: '/api/v1/admin/funding',
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: {
+          userId: normalUserId,
+          asset: 'USDT',
+          amount: '60000000000', // 600 USDT
+          reason: 'Phase 14 withdrawal test seed',
+          idempotencyKey: `p14-seed-${Date.now()}`,
+        },
       });
-      expect(dep1Res.statusCode).toBe(200);
+      expect(dep1Res.statusCode).toBe(201);
       const dep1Body = JSON.parse(dep1Res.payload);
       expect(dep1Body.status).toBe('ok');
-      expect(dep1Body.deposit.amount).toBe('60000000000');
+      expect(dep1Body.credit.amount).toBe('60000000000');
       expect(dep1Body.balance.available).toBe('60000000000');
-
-      // C. Another deposit of 500 USDT brings 24h total to 1,100 USDT > 1,000 USDT cap -> 422
-      const dep2Res = await app.inject({
-        method: 'POST',
-        url: '/api/v1/wallet/deposit',
-        headers: { authorization: `Bearer ${normalToken}` },
-        payload: { asset: 'USDT', amount: '50000000000' }, // 500 USDT
-      });
-      expect(dep2Res.statusCode).toBe(422);
-      expect(JSON.parse(dep2Res.payload).error.code).toBe('DAILY_DEPOSIT_LIMIT_EXCEEDED');
     });
 
     it('2. Withdrawal lifecycle: request locks funds, rejection restores available balance', async () => {
@@ -744,7 +774,7 @@ describe('Phase 9: API Gateway Trading Routes', () => {
       });
       expect(histRes.statusCode).toBe(200);
       const histBody = JSON.parse(histRes.payload);
-      expect(histBody.deposits.length).toBeGreaterThan(0);
+      expect(histBody.adminCredits.length).toBeGreaterThan(0);
       expect(histBody.withdrawals.length).toBeGreaterThan(0);
       expect(histBody.withdrawals[0].id).toBe(withdrawalId);
       expect(histBody.withdrawals[0].status).toBe('REJECTED');
@@ -881,7 +911,12 @@ describe('Phase 9: API Gateway Trading Routes', () => {
     });
 
     it('6. Market management: create new market and patch parameters', async () => {
-      // Clean up previous runs if any
+      // Clean up previous runs if any & ensure AVAX asset exists
+      await app.prisma.asset.upsert({
+        where: { symbol: 'AVAX' },
+        update: { status: 'ACTIVE', isActive: true },
+        create: { symbol: 'AVAX', name: 'Avalanche', decimals: 8, status: 'ACTIVE', isActive: true },
+      });
       await app.prisma.market.deleteMany({ where: { symbol: 'AVAX_USDT' } });
       (app.marketConfigCache as any).cache.delete('AVAX_USDT');
       runner.getState().markets.delete('AVAX_USDT');
@@ -939,7 +974,9 @@ describe('Phase 9: API Gateway Trading Routes', () => {
     });
 
     it('8. Acceptance Criterion: Audit rows exist for every admin test action', async () => {
-      const auditRows = await app.prisma.auditLog.findMany();
+      const auditRows = await app.prisma.auditLog.findMany({
+        where: { actorId: adminUserId },
+      });
       expect(auditRows.length).toBeGreaterThan(0);
 
       const actions = auditRows.map((a) => a.action);
@@ -959,12 +996,18 @@ describe('Phase 9: API Gateway Trading Routes', () => {
     });
 
     it('9. Acceptance Criterion: Invariant 2 (Conservation) holds across mixed deposit/withdraw/trade simulation', async () => {
-      // Seed Trader 2 with SOL
+      // Seed Trader 2 with SOL via admin funding
       await app.inject({
         method: 'POST',
-        url: '/api/v1/wallet/deposit',
-        headers: { authorization: `Bearer ${trader2Token}` },
-        payload: { asset: 'SOL', amount: '50000000000' }, // 500 SOL
+        url: '/api/v1/admin/funding',
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: {
+          userId: trader2Id,
+          asset: 'SOL',
+          amount: '50000000000', // 500 SOL
+          reason: 'Conservation test seed',
+          idempotencyKey: `p14-t2-seed-${Date.now()}`,
+        },
       });
 
       // Trader 2 places SELL 1 SOL @ 140.00

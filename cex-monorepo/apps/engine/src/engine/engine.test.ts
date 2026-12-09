@@ -1013,4 +1013,130 @@ describe('Matching Engine Core (Phase 6)', () => {
       Engine.checkInvariants(state);
     });
   });
+
+  describe('Admin Panel Engine Support (ADMIN_CREDIT, Versioned MARKET_CONFIG, minQty/maxQty)', () => {
+    it('processes ADMIN_CREDIT idempotently and rejects stale MARKET_CONFIG versions while enforcing minQty/maxQty', () => {
+      const state = Engine.createInitialState([]);
+      let seq = 1n;
+
+      // 1. ADMIN_CREDIT credits balance with reason ADMIN_CREDIT
+      const creditCmd: Command = {
+        commandId: 'admin-cr-1',
+        type: 'ADMIN_CREDIT',
+        userId: 'trader-1',
+        ts: 1000,
+        payload: {
+          asset: 'USDT',
+          amount: '1000000000000',
+          refId: 'admin-cr-1',
+          adminId: 'admin-1',
+          reason: 'QA Allocation',
+        },
+      };
+      const res1 = Engine.process(state, creditCmd, createContext(seq++));
+      expect(res1.reply.status).toBe('OK');
+      expect(res1.events[0]?.data['reason']).toBe('ADMIN_CREDIT');
+      expect(res1.events[0]?.data['delta']).toBe('1000000000000');
+
+      // Duplicate commandId replay does not double-credit
+      const res2 = Engine.process(state, creditCmd, createContext(seq++));
+      expect(res2.reply.status).toBe('OK');
+      expect(state.balanceManager.get('trader-1', 'USDT').available).toBe(1000000000000n);
+
+      // 2. Register version 2 market config with minQty/maxQty
+      Engine.process(
+        state,
+        {
+          commandId: 'mkt-v2',
+          type: 'MARKET_CONFIG',
+          ts: 1002,
+          payload: {
+            symbol: 'SOL_USDT',
+            baseAsset: 'SOL',
+            quoteAsset: 'USDT',
+            tickSize: '1000000',
+            lotSize: '1000000',
+            minQty: '50000000',
+            maxQty: '200000000',
+            minNotional: '500000000',
+            makerFeeBps: '8',
+            takerFeeBps: '10',
+            version: '2',
+            status: MarketStatus.ACTIVE,
+          },
+        },
+        createContext(seq++)
+      );
+
+      // Stale version 1 config is ignored
+      const staleRes = Engine.process(
+        state,
+        {
+          commandId: 'mkt-v1-stale',
+          type: 'MARKET_CONFIG',
+          ts: 1003,
+          payload: {
+            symbol: 'SOL_USDT',
+            baseAsset: 'SOL',
+            quoteAsset: 'USDT',
+            tickSize: '1000000',
+            lotSize: '1000000',
+            minNotional: '500000000',
+            version: '1',
+            status: MarketStatus.HALTED,
+          },
+        },
+        createContext(seq++)
+      );
+      expect(staleRes.events).toHaveLength(0);
+      expect(state.markets.get('SOL_USDT')?.config.status).toBe(MarketStatus.ACTIVE);
+      expect(state.markets.get('SOL_USDT')?.config.version).toBe(2);
+
+      // Below minQty is rejected
+      const belowMin = Engine.process(
+        state,
+        {
+          commandId: 'ord-below-min',
+          type: 'PLACE_ORDER',
+          userId: 'trader-1',
+          ts: 1004,
+          payload: {
+            orderId: 'ord-below-min',
+            market: 'SOL_USDT',
+            side: Side.BUY,
+            type: OrderType.LIMIT,
+            price: '10000000000',
+            quantity: '10000000',
+          },
+        },
+        createContext(seq++)
+      );
+      expect(belowMin.reply.status).toBe('REJECTED');
+      expect(belowMin.reply.code).toBe(RejectCode.INVALID_LOT);
+
+      // Above maxQty is rejected
+      const aboveMax = Engine.process(
+        state,
+        {
+          commandId: 'ord-above-max',
+          type: 'PLACE_ORDER',
+          userId: 'trader-1',
+          ts: 1005,
+          payload: {
+            orderId: 'ord-above-max',
+            market: 'SOL_USDT',
+            side: Side.BUY,
+            type: OrderType.LIMIT,
+            price: '10000000000',
+            quantity: '300000000',
+          },
+        },
+        createContext(seq++)
+      );
+      expect(aboveMax.reply.status).toBe('REJECTED');
+      expect(aboveMax.reply.code).toBe(RejectCode.INVALID_LOT);
+
+      Engine.checkInvariants(state);
+    });
+  });
 });

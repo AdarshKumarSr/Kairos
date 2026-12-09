@@ -173,6 +173,77 @@ export interface FeeReportDto {
   tradeCount?: number;
 }
 
+export type AssetStatusDto = 'ACTIVE' | 'SUSPENDED' | 'RETIRED';
+
+export interface AdminAssetDto {
+  id: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  description: string | null;
+  status: AssetStatusDto;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminUserBalanceDto {
+  asset: string;
+  decimals: number;
+  available: string;
+  locked: string;
+}
+
+export interface AdminUserDto {
+  id: string;
+  email: string;
+  role: 'USER' | 'ADMIN';
+  isActive: boolean;
+  kycLevel: number;
+  createdAt: string;
+  balances: AdminUserBalanceDto[];
+}
+
+export type CreditRequestStatusDto = 'PENDING' | 'PROCESSING' | 'APPROVED' | 'REJECTED';
+
+export interface CreditRequestDto {
+  id: string;
+  userId: string;
+  assetId: string;
+  asset: string;
+  amount: string;
+  reason: string;
+  status: CreditRequestStatusDto;
+  adminNote: string | null;
+  adminCreditId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  decidedAt: string | null;
+}
+
+export interface AdminCreditRequestDto extends CreditRequestDto {
+  userEmail: string;
+  adminId: string | null;
+  adminEmail: string | null;
+  engineSeq: string | null;
+}
+
+export interface AdminCreditDto {
+  id: string;
+  idempotencyKey: string;
+  adminId: string;
+  adminEmail?: string;
+  userId: string;
+  userEmail?: string;
+  assetId: string;
+  asset: string;
+  amount: string;
+  reason: string;
+  status: string;
+  engineSeq: string | null;
+  createdAt: string;
+}
+
 export class ApiClientError extends Error {
   public readonly status: number;
   public readonly code: string;
@@ -253,7 +324,7 @@ class ApiClient {
     isRetry = false
   ): Promise<T> {
     const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
+      ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(options.headers as Record<string, string>),
     };
 
@@ -310,7 +381,7 @@ class ApiClient {
     this.refreshPromise = (async () => {
       try {
         const csrf = this.getCsrfToken();
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        const headers: Record<string, string> = {};
         if (csrf) headers['x-csrf-token'] = csrf;
 
         const res = await fetch(`${this.baseUrl}/api/v1/auth/refresh`, {
@@ -452,33 +523,89 @@ class ApiClient {
   public readonly wallet = {
     getBalances: () =>
       this.request<{ balances: BalanceDto[] }>('/api/v1/balances'),
-    deposit: (asset: string, amount: string) =>
-      this.request<{ deposit: DepositDto; balance: BalanceDto }>('/api/v1/wallet/deposit', {
-        method: 'POST',
-        body: JSON.stringify({ asset, amount }),
-      }),
     withdraw: (asset: string, amount: string) =>
       this.request<{ withdrawal: WithdrawalDto; balance?: BalanceDto }>('/api/v1/wallet/withdraw', {
         method: 'POST',
         body: JSON.stringify({ asset, amount }),
       }),
     getHistory: () =>
-      this.request<{ deposits: DepositDto[]; withdrawals: WithdrawalDto[] }>(
-        '/api/v1/wallet/history'
+      this.request<{
+        deposits: DepositDto[];
+        adminCredits?: Array<{ id: string; userId: string; asset: string; amount: string; reason: string; createdAt: string }>;
+        withdrawals: WithdrawalDto[];
+      }>('/api/v1/wallet/history'),
+    getAssets: () =>
+      this.request<{ assets: Array<{ id: string; symbol: string; name: string; decimals: number; description: string | null; status: string }> }>(
+        '/api/v1/wallet/assets'
       ),
+    getCreditRequests: () =>
+      this.request<{ creditRequests: CreditRequestDto[] }>('/api/v1/wallet/credit-requests'),
+    requestCredit: (payload: { asset: string; amount: string; reason: string }) =>
+      this.request<{ status: string; creditRequest: CreditRequestDto }>('/api/v1/wallet/credit-requests', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
   };
 
   // Admin Controls
   public readonly admin = {
+    getAssets: (params?: { search?: string; status?: AssetStatusDto }) => {
+      const sp = new URLSearchParams();
+      if (params?.search) sp.set('search', params.search);
+      if (params?.status) sp.set('status', params.status);
+      const q = sp.toString();
+      return this.request<{ status: string; assets: AdminAssetDto[] }>(
+        `/api/v1/admin/assets${q ? `?${q}` : ''}`
+      );
+    },
+    createAsset: (asset: {
+      symbol: string;
+      name: string;
+      decimals: number;
+      description?: string;
+      status?: 'ACTIVE' | 'SUSPENDED';
+    }) =>
+      this.request<{ status: string; asset: AdminAssetDto }>('/api/v1/admin/assets', {
+        method: 'POST',
+        body: JSON.stringify(asset),
+      }),
+    updateAsset: (
+      symbol: string,
+      updates: { name?: string; decimals?: number; description?: string | null }
+    ) =>
+      this.request<{ status: string; asset: AdminAssetDto }>(`/api/v1/admin/assets/${symbol}`, {
+        method: 'PATCH',
+        body: JSON.stringify(updates),
+      }),
+    activateAsset: (symbol: string) =>
+      this.request<{ status: string; asset: AdminAssetDto }>(
+        `/api/v1/admin/assets/${symbol}/activate`,
+        { method: 'POST' }
+      ),
+    suspendAsset: (symbol: string) =>
+      this.request<{ status: string; asset: AdminAssetDto }>(
+        `/api/v1/admin/assets/${symbol}/suspend`,
+        { method: 'POST' }
+      ),
+    retireAsset: (symbol: string) =>
+      this.request<{ status: string; asset: AdminAssetDto }>(
+        `/api/v1/admin/assets/${symbol}/retire`,
+        { method: 'POST' }
+      ),
+    getMarkets: () =>
+      this.request<{ status: string; markets: MarketConfig[] }>('/api/v1/admin/markets'),
     createMarket: (market: {
       symbol: string;
       baseAsset: string;
       quoteAsset: string;
       tickSize: string;
       lotSize: string;
+      minQty?: string;
+      maxQty?: string;
       minNotional: string;
       makerFeeBps?: number;
       takerFeeBps?: number;
+      status?: 'DRAFT' | 'ACTIVE';
     }) =>
       this.request<{ status: string; market: MarketConfig }>('/api/v1/admin/markets', {
         method: 'POST',
@@ -489,6 +616,8 @@ class ApiClient {
       updates: {
         tickSize?: string;
         lotSize?: string;
+        minQty?: string | null;
+        maxQty?: string | null;
         minNotional?: string;
         makerFeeBps?: number;
         takerFeeBps?: number;
@@ -498,6 +627,11 @@ class ApiClient {
         method: 'PATCH',
         body: JSON.stringify(updates),
       }),
+    activateMarket: (symbol: string) =>
+      this.request<{ status: string; market: MarketConfig }>(
+        `/api/v1/admin/markets/${symbol}/activate`,
+        { method: 'POST' }
+      ),
     haltMarket: (symbol: string) =>
       this.request<{ status: string; symbol: string; marketStatus: string }>(
         `/api/v1/admin/markets/${symbol}/halt`,
@@ -507,6 +641,74 @@ class ApiClient {
       this.request<{ status: string; symbol: string; marketStatus: string }>(
         `/api/v1/admin/markets/${symbol}/resume`,
         { method: 'POST' }
+      ),
+    retireMarket: (symbol: string) =>
+      this.request<{ status: string; symbol: string; marketStatus: string; version: number }>(
+        `/api/v1/admin/markets/${symbol}/retire`,
+        { method: 'POST' }
+      ),
+    getUsers: (params?: { search?: string; limit?: number }) => {
+      const sp = new URLSearchParams();
+      if (params?.search) sp.set('search', params.search);
+      if (params?.limit) sp.set('limit', String(params.limit));
+      const q = sp.toString();
+      return this.request<{ status: string; users: AdminUserDto[] }>(
+        `/api/v1/admin/users${q ? `?${q}` : ''}`
+      );
+    },
+    getFundingHistory: (params?: { userId?: string; asset?: string; search?: string; limit?: number }) => {
+      const sp = new URLSearchParams();
+      if (params?.userId) sp.set('userId', params.userId);
+      if (params?.asset) sp.set('asset', params.asset);
+      if (params?.search) sp.set('search', params.search);
+      if (params?.limit) sp.set('limit', String(params.limit));
+      const q = sp.toString();
+      return this.request<{ status: string; credits: AdminCreditDto[] }>(
+        `/api/v1/admin/funding${q ? `?${q}` : ''}`
+      );
+    },
+    creditUserAsset: (payload: {
+      userId: string;
+      asset: string;
+      amount: string;
+      reason: string;
+      idempotencyKey: string;
+    }) =>
+      this.request<{
+        status: string;
+        idempotentReplay: boolean;
+        credit: AdminCreditDto;
+        balance: BalanceDto;
+      }>('/api/v1/admin/funding', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    getCreditRequests: (params?: { status?: CreditRequestStatusDto; asset?: string; search?: string; limit?: number }) => {
+      const sp = new URLSearchParams();
+      if (params?.status) sp.set('status', params.status);
+      if (params?.asset) sp.set('asset', params.asset);
+      if (params?.search) sp.set('search', params.search);
+      if (params?.limit) sp.set('limit', String(params.limit));
+      const q = sp.toString();
+      return this.request<{ creditRequests: AdminCreditRequestDto[] }>(
+        `/api/v1/admin/credit-requests${q ? `?${q}` : ''}`
+      );
+    },
+    approveCreditRequest: (id: string, adminNote?: string) =>
+      this.request<{ status: string; creditRequest: AdminCreditRequestDto; credit: AdminCreditDto; balance: BalanceDto }>(
+        `/api/v1/admin/credit-requests/${id}/approve`,
+        {
+          method: 'POST',
+          ...(adminNote ? { body: JSON.stringify({ adminNote }) } : {}),
+        }
+      ),
+    rejectCreditRequest: (id: string, adminNote: string) =>
+      this.request<{ status: string; creditRequest: AdminCreditRequestDto }>(
+        `/api/v1/admin/credit-requests/${id}/reject`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ adminNote }),
+        }
       ),
     approveWithdrawal: (id: string) =>
       this.request<{ status: string; withdrawal: WithdrawalDto }>(

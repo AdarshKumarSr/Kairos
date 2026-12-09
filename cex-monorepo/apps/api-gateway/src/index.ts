@@ -13,6 +13,7 @@ import { logApiRequest, logError, printStartupBanner } from '@cex/logger';
 import { AppError } from './errors/app-error.js';
 import { requireRole } from './middleware/auth.js';
 import { authRoutes } from './routes/auth.js';
+import { adminRoutes } from './routes/admin.js';
 import { tradingRoutes } from './routes/trading.js';
 import { docsRoutes } from './docs/openapi.js';
 import { EngineClient } from './engine/engine-client.js';
@@ -102,6 +103,7 @@ export async function buildApp(config: Config = loadConfig(), dependencies: Gate
     return { status: 'ok' };
   });
   await app.register(authRoutes, { prefix: '/api/v1/auth' });
+  await app.register(adminRoutes, { prefix: '/api/v1' });
   await app.register(tradingRoutes, { prefix: '/api/v1' });
   app.get('/api/v1/admin/test', { preHandler: requireRole('ADMIN') }, async () => ({ ok: true }));
 

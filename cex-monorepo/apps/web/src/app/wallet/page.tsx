@@ -7,9 +7,9 @@ import { AuthGuard } from '../../components/auth/AuthGuard';
 import { Button } from '../../components/ui/Button';
 import { Modal } from '../../components/ui/Modal';
 import { Input } from '../../components/ui/Input';
-import { api, type BalanceDto, type DepositDto, type WithdrawalDto } from '../../lib/api';
+import { api, type BalanceDto, type CreditRequestDto, type DepositDto, type WithdrawalDto } from '../../lib/api';
 import { formatQty, parseInputToScaled } from '../../lib/format';
-import { ArrowDownLeft, ArrowUpRight, Clock, CheckCircle2, XCircle, RefreshCw, AlertCircle } from 'lucide-react';
+import { ArrowDownLeft, ArrowUpRight, Clock, CheckCircle2, XCircle, RefreshCw, AlertCircle, PlusCircle } from 'lucide-react';
 
 interface AssetMeta {
   symbol: string;
@@ -24,11 +24,9 @@ const SUPPORTED_ASSETS: AssetMeta[] = [
   { symbol: 'ETH', name: 'Ethereum', initial: 'Ξ' },
 ];
 
-const DEV_DEPOSIT_MAX = 1000; // max 1000 units per simulated deposit
-
 type HistoryItem = {
   id: string;
-  type: 'DEPOSIT' | 'WITHDRAWAL';
+  type: 'DEPOSIT' | 'ADMIN_CREDIT' | 'WITHDRAWAL';
   asset: string;
   amount: string;
   status: 'PENDING' | 'COMPLETED' | 'REJECTED';
@@ -38,26 +36,40 @@ type HistoryItem = {
 export default function WalletPage() {
   const [balances, setBalances] = useState<Record<string, BalanceDto>>({});
   const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [creditRequests, setCreditRequests] = useState<CreditRequestDto[]>([]);
+  const [eligibleAssets, setEligibleAssets] = useState<Array<{ symbol: string; name: string; decimals: number }>>(
+    SUPPORTED_ASSETS.map((a) => ({ symbol: a.symbol, name: a.name, decimals: 8 }))
+  );
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [page, setPage] = useState(1);
   const pageSize = 6;
 
   // Modal states
-  const [depositModalOpen, setDepositModalOpen] = useState(false);
   const [withdrawModalOpen, setWithdrawModalOpen] = useState(false);
+  const [creditModalOpen, setCreditModalOpen] = useState(false);
   const [selectedAsset, setSelectedAsset] = useState('USDT');
   const [amountInput, setAmountInput] = useState('');
+  const [creditAsset, setCreditAsset] = useState('USDT');
+  const [creditAmountInput, setCreditAmountInput] = useState('');
+  const [creditReason, setCreditReason] = useState('');
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const loadWalletData = async () => {
     try {
-      const [balancesRes, historyRes] = await Promise.all([
+      const [balancesRes, historyRes, creditReqRes, assetsRes] = await Promise.all([
         api.wallet.getBalances().catch(() => ({ balances: [] })),
-        api.wallet.getHistory().catch(() => ({ deposits: [], withdrawals: [] })),
+        api.wallet.getHistory().catch(() => ({ deposits: [], adminCredits: [], withdrawals: [] })),
+        api.wallet.getCreditRequests().catch(() => ({ creditRequests: [] })),
+        api.wallet.getAssets().catch(() => ({ assets: [] })),
       ]);
+
+      if (assetsRes.assets && assetsRes.assets.length > 0) {
+        setEligibleAssets(assetsRes.assets.map((a) => ({ symbol: a.symbol, name: a.name, decimals: a.decimals })));
+      }
+      setCreditRequests(creditReqRes.creditRequests ?? []);
 
       const bMap: Record<string, BalanceDto> = {};
       for (const a of SUPPORTED_ASSETS) {
@@ -76,6 +88,14 @@ export default function WalletPage() {
           amount: d.amount,
           status: 'COMPLETED' as const,
           createdAt: d.createdAt,
+        })),
+        ...(historyRes.adminCredits ?? []).map((c) => ({
+          id: c.id,
+          type: 'ADMIN_CREDIT' as const,
+          asset: c.asset,
+          amount: c.amount,
+          status: 'COMPLETED' as const,
+          createdAt: c.createdAt,
         })),
         ...historyRes.withdrawals.map((w: WithdrawalDto) => ({
           id: w.id,
@@ -106,14 +126,6 @@ export default function WalletPage() {
     loadWalletData();
   };
 
-  const openDeposit = (asset = 'USDT') => {
-    setSelectedAsset(asset);
-    setAmountInput('');
-    setActionError(null);
-    setActionSuccess(null);
-    setDepositModalOpen(true);
-  };
-
   const openWithdraw = (asset = 'USDT') => {
     setSelectedAsset(asset);
     setAmountInput('');
@@ -122,35 +134,58 @@ export default function WalletPage() {
     setWithdrawModalOpen(true);
   };
 
-  const handleDepositSubmit = async (e: React.FormEvent) => {
+  const openRequestCredit = (asset = 'USDT') => {
+    setCreditAsset(asset);
+    setCreditAmountInput('');
+    setCreditReason('');
+    setActionError(null);
+    setActionSuccess(null);
+    setCreditModalOpen(true);
+  };
+
+  const handleRequestCreditSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setActionError(null);
     setActionSuccess(null);
 
-    const val = parseFloat(amountInput);
-    if (!amountInput || isNaN(val) || val <= 0) {
-      setActionError('Please enter a valid amount greater than 0.');
+    const trimmed = creditAmountInput.trim();
+    if (!/^\d+(\.\d{1,8})?$/.test(trimmed)) {
+      setActionError('Please enter a valid positive number (up to 8 decimal places).');
       return;
     }
-    if (val > DEV_DEPOSIT_MAX) {
-      setActionError(`Maximum simulated deposit is ${DEV_DEPOSIT_MAX} ${selectedAsset}.`);
+
+    const scaled = parseInputToScaled(trimmed);
+    if (scaled <= 0n) {
+      setActionError('Requested amount must be greater than zero.');
+      return;
+    }
+
+    const reasonTrimmed = creditReason.trim();
+    if (reasonTrimmed.length < 3) {
+      setActionError('Please provide a reason (at least 3 characters).');
       return;
     }
 
     try {
       setIsSubmitting(true);
-      const scaledAmount = parseInputToScaled(amountInput).toString();
-      await api.wallet.deposit(selectedAsset, scaledAmount);
-      setActionSuccess(`Successfully deposited ${amountInput} ${selectedAsset}.`);
-      setAmountInput('');
+      await api.wallet.requestCredit({
+        asset: creditAsset,
+        amount: scaled.toString(),
+        reason: reasonTrimmed,
+      });
+      setActionSuccess(
+        `Credit request for ${trimmed} ${creditAsset} submitted for administrator review. Your balance will update once approved.`
+      );
+      setCreditAmountInput('');
+      setCreditReason('');
       await loadWalletData();
       setTimeout(() => {
-        setDepositModalOpen(false);
+        setCreditModalOpen(false);
         setActionSuccess(null);
-      }, 1200);
+      }, 1400);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Deposit failed. Please try again.';
-      setActionError(msg);
+      setActionError(err instanceof Error ? err.message : 'Failed to submit credit request.');
     } finally {
       setIsSubmitting(false);
     }
@@ -212,7 +247,7 @@ export default function WalletPage() {
             <div className="flex flex-col gap-2">
               <h1 className="text-3xl md:text-4xl font-semibold tracking-tight">Wallet</h1>
               <p className="text-sm text-muted max-w-xl">
-                Simulated balances for paper-trading. Deposits and withdrawals are ledger entries executed under zero-float scaled arithmetic.
+                Simulated paper-trading balances. Demo assets are distributed centrally by administrators; withdrawals are simulated exchange ledger requests (not real blockchain transfers).
               </p>
             </div>
             <div className="flex items-center gap-3">
@@ -224,8 +259,13 @@ export default function WalletPage() {
               >
                 Refresh
               </Button>
-              <Button variant="primary" size="md" onClick={() => openDeposit('USDT')}>
-                Deposit
+              <Button
+                variant="primary"
+                size="md"
+                onClick={() => openRequestCredit('USDT')}
+                leftIcon={<PlusCircle className="w-4 h-4" />}
+              >
+                Request Credit
               </Button>
               <Button variant="outline" size="md" onClick={() => openWithdraw('USDT')}>
                 Withdraw
@@ -281,13 +321,6 @@ export default function WalletPage() {
                             <Button
                               size="sm"
                               variant="outline"
-                              onClick={() => openDeposit(asset.symbol)}
-                            >
-                              Deposit
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="ghost"
                               onClick={() => openWithdraw(asset.symbol)}
                             >
                               Withdraw
@@ -332,7 +365,7 @@ export default function WalletPage() {
                   ) : paginatedHistory.length === 0 ? (
                     <tr>
                       <td colSpan={5} className="py-12 text-center text-muted">
-                        No deposits or withdrawals recorded yet. Click &quot;Deposit&quot; to add funds.
+                        No wallet transactions recorded yet. Demo assets are distributed by an administrator.
                       </td>
                     </tr>
                   ) : (
@@ -343,13 +376,13 @@ export default function WalletPage() {
                         </td>
                         <td className="py-4 px-4 font-medium">
                           <span className="inline-flex items-center gap-1.5">
-                            {item.type === 'DEPOSIT' ? (
+                            {item.type === 'DEPOSIT' || item.type === 'ADMIN_CREDIT' ? (
                               <ArrowDownLeft className="w-4 h-4 text-up" />
                             ) : (
                               <ArrowUpRight className="w-4 h-4 text-warn" />
                             )}
-                            <span className={item.type === 'DEPOSIT' ? 'text-up' : 'text-text'}>
-                              {item.type === 'DEPOSIT' ? 'Deposit' : 'Withdrawal'}
+                            <span className={item.type === 'DEPOSIT' || item.type === 'ADMIN_CREDIT' ? 'text-up' : 'text-text'}>
+                              {item.type === 'ADMIN_CREDIT' ? 'Admin Credit' : item.type === 'DEPOSIT' ? 'Deposit' : 'Withdrawal'}
                             </span>
                           </span>
                         </td>
@@ -415,16 +448,97 @@ export default function WalletPage() {
               </div>
             )}
           </section>
+
+          {/* Credit Requests Section */}
+          <section className="flex flex-col gap-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-xl font-semibold tracking-tight">My Credit Requests</h2>
+                <p className="text-xs text-muted">
+                  Demo asset requests submitted to administrators. Submitting a request does not alter your balance until approved.
+                </p>
+              </div>
+              <span className="text-xs text-muted">{creditRequests.length} request(s)</span>
+            </div>
+
+            <div className="bg-surface border border-line rounded-xl overflow-x-auto shadow-sm">
+              <table className="w-full text-left text-sm">
+                <thead className="border-b border-line text-xs text-muted font-medium bg-surface2/30 select-none">
+                  <tr>
+                    <th className="py-3.5 px-6">Time</th>
+                    <th className="py-3.5 px-4">Asset</th>
+                    <th className="py-3.5 px-4 text-right">Amount</th>
+                    <th className="py-3.5 px-4">Reason</th>
+                    <th className="py-3.5 px-4">Status</th>
+                    <th className="py-3.5 px-6">Admin Note / Ref</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line/40">
+                  {creditRequests.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-muted text-sm">
+                        No credit requests submitted yet. Click &ldquo;Request Credit&rdquo; to request demo assets.
+                      </td>
+                    </tr>
+                  ) : (
+                    creditRequests.map((req) => (
+                      <tr key={req.id} className="hover:bg-surface2/20 transition-colors">
+                        <td className="py-3.5 px-6 text-xs text-muted font-mono whitespace-nowrap">
+                          {new Date(req.createdAt).toLocaleString()}
+                        </td>
+                        <td className="py-3.5 px-4 font-semibold text-text">{req.asset}</td>
+                        <td className="py-3.5 px-4 text-right font-mono font-medium text-text">
+                          {formatQty(req.amount)}
+                        </td>
+                        <td className="py-3.5 px-4 text-xs text-text max-w-xs truncate" title={req.reason}>
+                          {req.reason}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          {req.status === 'APPROVED' && (
+                            <span className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-1 rounded-full bg-up-soft text-up border border-up/20">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              APPROVED
+                            </span>
+                          )}
+                          {(req.status === 'PENDING' || req.status === 'PROCESSING') && (
+                            <span className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-1 rounded-full bg-amber-500/10 text-amber-500 border border-amber-500/20">
+                              <Clock className="w-3.5 h-3.5" />
+                              {req.status}
+                            </span>
+                          )}
+                          {req.status === 'REJECTED' && (
+                            <span className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-1 rounded-full bg-down-soft text-down border border-down/20">
+                              <XCircle className="w-3.5 h-3.5" />
+                              REJECTED
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-6 text-xs text-muted">
+                          {req.adminNote ? <span>{req.adminNote}</span> : null}
+                          {req.adminCreditId ? (
+                            <span className="block font-mono text-[11px] text-muted">
+                              Ref: {req.adminCreditId.slice(0, 8)}...
+                            </span>
+                          ) : null}
+                          {!req.adminNote && !req.adminCreditId ? '—' : null}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
         </main>
 
-        {/* Deposit Modal */}
+        {/* Request Credit Modal */}
         <Modal
-          isOpen={depositModalOpen}
-          onClose={() => setDepositModalOpen(false)}
-          title={`Simulated Deposit: ${selectedAsset}`}
-          description={`Simulate crediting your ledger with testnet funds (max ${DEV_DEPOSIT_MAX} ${selectedAsset} per request).`}
+          isOpen={creditModalOpen}
+          onClose={() => setCreditModalOpen(false)}
+          title="Request Demo Asset Credit"
+          description="Submit a request to an administrator for simulated paper-trading funds. Your balance will only update after admin approval."
         >
-          <form onSubmit={handleDepositSubmit} className="flex flex-col gap-4">
+          <form onSubmit={handleRequestCreditSubmit} className="flex flex-col gap-4">
             {actionError && (
               <div className="p-3 bg-down-soft border border-down/30 rounded-lg text-down text-xs flex items-center gap-2">
                 <AlertCircle className="w-4 h-4 flex-shrink-0" />
@@ -439,16 +553,16 @@ export default function WalletPage() {
             )}
 
             <div className="flex flex-col gap-1.5">
-              <label htmlFor="deposit-asset" className="text-xs font-medium text-muted">
-                Select Asset
+              <label htmlFor="credit-asset" className="text-xs font-medium text-muted">
+                Asset
               </label>
               <select
-                id="deposit-asset"
-                value={selectedAsset}
-                onChange={(e) => setSelectedAsset(e.target.value)}
+                id="credit-asset"
+                value={creditAsset}
+                onChange={(e) => setCreditAsset(e.target.value)}
                 className="w-full bg-surface2 border border-line rounded-lg px-3 py-2.5 text-sm text-text outline-none focus:border-accent"
               >
-                {SUPPORTED_ASSETS.map((a) => (
+                {eligibleAssets.map((a) => (
                   <option key={a.symbol} value={a.symbol}>
                     {a.symbol} — {a.name}
                   </option>
@@ -457,20 +571,30 @@ export default function WalletPage() {
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <div className="flex justify-between items-center text-xs text-muted">
-                <label htmlFor="deposit-amount" className="font-medium">
-                  Deposit Amount
-                </label>
-                <span>Max: {DEV_DEPOSIT_MAX} {selectedAsset}</span>
-              </div>
+              <label htmlFor="credit-amount" className="text-xs font-medium text-muted">
+                Requested Amount
+              </label>
               <Input
-                id="deposit-amount"
+                id="credit-amount"
                 type="text"
                 inputMode="decimal"
-                placeholder="0.00"
-                value={amountInput}
-                onChange={(e) => setAmountInput(e.target.value)}
+                placeholder="10000"
+                value={creditAmountInput}
+                onChange={(e) => setCreditAmountInput(e.target.value)}
                 autoFocus
+              />
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="credit-reason" className="text-xs font-medium text-muted">
+                Reason / Message
+              </label>
+              <Input
+                id="credit-reason"
+                type="text"
+                placeholder="e.g. Need paper USDT to test SOL_USDT limit orders"
+                value={creditReason}
+                onChange={(e) => setCreditReason(e.target.value)}
               />
             </div>
 
@@ -479,7 +603,7 @@ export default function WalletPage() {
                 type="button"
                 variant="outline"
                 className="flex-1"
-                onClick={() => setDepositModalOpen(false)}
+                onClick={() => setCreditModalOpen(false)}
               >
                 Cancel
               </Button>
@@ -488,8 +612,9 @@ export default function WalletPage() {
                 variant="primary"
                 className="flex-1"
                 isLoading={isSubmitting}
+                disabled={isSubmitting}
               >
-                Confirm Deposit
+                Submit Credit Request
               </Button>
             </div>
           </form>
@@ -499,8 +624,8 @@ export default function WalletPage() {
         <Modal
           isOpen={withdrawModalOpen}
           onClose={() => setWithdrawModalOpen(false)}
-          title={`Simulated Withdrawal: ${selectedAsset}`}
-          description="Request a withdrawal. Requested funds are locked in your ledger until approved by an admin."
+          title={`Simulated Exchange Withdrawal: ${selectedAsset}`}
+          description="Simulated exchange withdrawal (not a real blockchain transfer). Requested funds are locked in your ledger until approved by an admin."
         >
           <form onSubmit={handleWithdrawSubmit} className="flex flex-col gap-4">
             {actionError && (

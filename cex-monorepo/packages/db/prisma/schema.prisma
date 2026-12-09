@@ -31,10 +31,18 @@ enum OrderStatus {
   REJECTED
 }
 
+enum AssetStatus {
+  ACTIVE
+  SUSPENDED
+  RETIRED
+}
+
 enum MarketStatus {
+  DRAFT
   ACTIVE
   HALTED
   DELISTED
+  RETIRED
 }
 
 enum LedgerReason {
@@ -45,6 +53,7 @@ enum LedgerReason {
   LOCK
   UNLOCK
   ADJUSTMENT
+  ADMIN_CREDIT
 }
 
 enum WithdrawStatus {
@@ -52,6 +61,13 @@ enum WithdrawStatus {
   APPROVED
   REJECTED
   COMPLETED
+}
+
+enum CreditRequestStatus {
+  PENDING
+  PROCESSING
+  APPROVED
+  REJECTED
 }
 
 model User {
@@ -68,6 +84,10 @@ model User {
   tokens RefreshToken[]
   deposits Deposit[]
   withdrawals Withdrawal[]
+  adminCreditsReceived AdminCredit[] @relation("AdminCreditTarget")
+  adminCreditsIssued AdminCredit[] @relation("AdminCreditIssuer")
+  creditRequests CreditRequest[] @relation("CreditRequestUser")
+  creditRequestsDecided CreditRequest[] @relation("CreditRequestAdmin")
 }
 
 model Asset {
@@ -75,8 +95,14 @@ model Asset {
   symbol String @unique
   name String
   decimals Int @default(8)
+  description String?
+  status AssetStatus @default(ACTIVE)
   isActive Boolean @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
   balances Balance[]
+  adminCredits AdminCredit[]
+  creditRequests CreditRequest[]
 }
 
 model Market {
@@ -86,9 +112,12 @@ model Market {
   quoteAsset String
   tickSize BigInt
   lotSize BigInt
+  minQty BigInt?
+  maxQty BigInt?
   minNotional BigInt
   makerFeeBps Int @default(8)
   takerFeeBps Int @default(10)
+  version Int @default(1)
   status MarketStatus @default(ACTIVE)
 }
 
@@ -197,4 +226,48 @@ model AuditLog {
   action String
   meta Json
   createdAt DateTime @default(now())
+}
+
+model AdminCredit {
+  id String @id @default(uuid())
+  idempotencyKey String @unique
+  adminId String
+  userId String
+  assetId String
+  asset String
+  amount BigInt
+  reason String
+  status String @default("COMPLETED")
+  engineSeq BigInt?
+  createdAt DateTime @default(now())
+  admin User @relation("AdminCreditIssuer", fields: [adminId], references: [id])
+  user User @relation("AdminCreditTarget", fields: [userId], references: [id])
+  assetRecord Asset @relation(fields: [assetId], references: [id])
+  creditRequest CreditRequest?
+  @@index([userId, createdAt])
+  @@index([adminId, createdAt])
+  @@index([asset, createdAt])
+}
+
+model CreditRequest {
+  id String @id @default(uuid())
+  userId String
+  assetId String
+  asset String
+  amount BigInt
+  reason String
+  status CreditRequestStatus @default(PENDING)
+  adminId String?
+  adminNote String?
+  adminCreditId String? @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  decidedAt DateTime?
+  user User @relation("CreditRequestUser", fields: [userId], references: [id])
+  decidedBy User? @relation("CreditRequestAdmin", fields: [adminId], references: [id])
+  assetRecord Asset @relation(fields: [assetId], references: [id])
+  adminCredit AdminCredit? @relation(fields: [adminCreditId], references: [id])
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+  @@index([asset, createdAt])
 }

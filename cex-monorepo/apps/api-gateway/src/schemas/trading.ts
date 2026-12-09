@@ -113,19 +113,24 @@ export const withdrawalIdParamSchema = z.object({
 });
 
 export const createMarketSchema = z.object({
-  symbol: z.string().min(1, 'Symbol is required'),
-  baseAsset: z.string().min(1, 'Base asset is required'),
-  quoteAsset: z.string().min(1, 'Quote asset is required'),
+  symbol: z.string().min(3, 'Symbol is required').regex(/^[A-Z0-9]+_[A-Z0-9]+$/, 'Symbol must match BASE_QUOTE format'),
+  baseAsset: z.string().min(1, 'Base asset is required').transform((s) => s.trim().toUpperCase()),
+  quoteAsset: z.string().min(1, 'Quote asset is required').transform((s) => s.trim().toUpperCase()),
   tickSize: z.string().regex(/^\d+$/, 'Tick size must be scaled integer'),
   lotSize: z.string().regex(/^\d+$/, 'Lot size must be scaled integer'),
+  minQty: z.string().regex(/^\d+$/, 'Min quantity must be scaled integer').optional(),
+  maxQty: z.string().regex(/^\d+$/, 'Max quantity must be scaled integer').optional(),
   minNotional: z.string().regex(/^\d+$/, 'Min notional must be scaled integer'),
   makerFeeBps: z.coerce.number().int().min(0).max(1000).default(8),
   takerFeeBps: z.coerce.number().int().min(0).max(1000).default(10),
+  status: z.enum(['DRAFT', 'ACTIVE']).default('ACTIVE'),
 });
 
 export const updateMarketSchema = z.object({
   tickSize: z.string().regex(/^\d+$/).optional(),
   lotSize: z.string().regex(/^\d+$/).optional(),
+  minQty: z.string().regex(/^\d+$/).nullable().optional(),
+  maxQty: z.string().regex(/^\d+$/).nullable().optional(),
   minNotional: z.string().regex(/^\d+$/).optional(),
   makerFeeBps: z.coerce.number().int().min(0).max(1000).optional(),
   takerFeeBps: z.coerce.number().int().min(0).max(1000).optional(),

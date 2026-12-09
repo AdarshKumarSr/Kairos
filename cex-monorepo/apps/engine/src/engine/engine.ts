@@ -61,14 +61,17 @@ export class Engine {
       quoteAsset: cfg.quoteAsset,
       tickSize: BigInt(cfg.tickSize),
       lotSize: BigInt(cfg.lotSize),
+      minQty: cfg.minQty ? BigInt(cfg.minQty) : undefined,
+      maxQty: cfg.maxQty ? BigInt(cfg.maxQty) : undefined,
       minNotional: BigInt(cfg.minNotional),
       makerFeeBps: cfg.makerFeeBps,
       takerFeeBps: cfg.takerFeeBps,
+      version: cfg.version,
       status: cfg.status,
     };
   }
 
-  static registerMarket(state: EngineState, config: MarketConfig | ParsedMarketConfig): void {
+  static registerMarket(state: EngineState, config: MarketConfig | ParsedMarketConfig): boolean {
     const parsed: ParsedMarketConfig =
       typeof config.tickSize === 'string'
         ? Engine.parseMarketConfig(config as MarketConfig)
@@ -76,6 +79,13 @@ export class Engine {
 
     const existing = state.markets.get(parsed.symbol);
     if (existing) {
+      if (
+        parsed.version !== undefined &&
+        existing.config.version !== undefined &&
+        parsed.version < existing.config.version
+      ) {
+        return false; // Ignore stale configuration version
+      }
       existing.config = parsed;
     } else {
       state.markets.set(parsed.symbol, {
@@ -83,6 +93,7 @@ export class Engine {
         book: new Book(parsed.symbol),
       });
     }
+    return true;
   }
 
   /**
@@ -313,6 +324,53 @@ export class Engine {
         break;
       }
 
+      case 'ADMIN_CREDIT': {
+        const userId = String(command.userId ?? command.payload.userId ?? '');
+        const asset = String(command.payload.asset ?? '');
+        const amount = BigInt(String(command.payload.amount ?? '0'));
+        const refId = String(command.payload.refId ?? command.commandId);
+        const adminId = String(command.payload.adminId ?? '');
+        const adminReason = String(command.payload.reason ?? 'ADMIN_CREDIT');
+
+        if (!userId || !asset || amount <= 0n) {
+          events.push({
+            engineSeq: ctx.engineSeq.toString(),
+            commandId: command.commandId,
+            type: 'ORDER_REJECTED',
+            ts: ctx.now,
+            data: {
+              userId,
+              asset,
+              code: RejectCode.INVALID_LOT,
+              reason: 'Invalid ADMIN_CREDIT parameters: userId, asset, and positive amount are required',
+            },
+          });
+          break;
+        }
+
+        state.balanceManager.deposit(userId, asset, amount);
+        const bal = state.balanceManager.get(userId, asset);
+
+        events.push({
+          engineSeq: ctx.engineSeq.toString(),
+          commandId: command.commandId,
+          type: 'BALANCE_UPDATED',
+          ts: ctx.now,
+          data: {
+            userId,
+            asset,
+            available: bal.available.toString(),
+            locked: bal.locked.toString(),
+            delta: amount.toString(),
+            reason: 'ADMIN_CREDIT',
+            refId,
+            adminId,
+            adminReason,
+          },
+        });
+        break;
+      }
+
       case 'WITHDRAW_REQUEST': {
         const userId = String(command.userId ?? command.payload.userId ?? '');
         const asset = String(command.payload.asset ?? '');
@@ -358,7 +416,19 @@ export class Engine {
       case 'WITHDRAW_COMPLETE': {
         const withdrawalId = String(command.payload.withdrawalId ?? command.payload.refId ?? command.commandId);
         const pw = state.balanceManager.withdrawComplete(withdrawalId);
-        if (pw) {
+        if (!pw) {
+          events.push({
+            engineSeq: ctx.engineSeq.toString(),
+            commandId: command.commandId,
+            type: 'ORDER_REJECTED',
+            ts: ctx.now,
+            data: {
+              withdrawalId,
+              code: RejectCode.ORDER_NOT_FOUND,
+              reason: `Pending withdrawal ${withdrawalId} not found in engine`,
+            },
+          });
+        } else {
           const bal = state.balanceManager.get(pw.userId, pw.asset);
           events.push({
             engineSeq: ctx.engineSeq.toString(),
@@ -383,7 +453,19 @@ export class Engine {
       case 'WITHDRAW_REJECT': {
         const withdrawalId = String(command.payload.withdrawalId ?? command.payload.refId ?? command.commandId);
         const pw = state.balanceManager.withdrawReject(withdrawalId);
-        if (pw) {
+        if (!pw) {
+          events.push({
+            engineSeq: ctx.engineSeq.toString(),
+            commandId: command.commandId,
+            type: 'ORDER_REJECTED',
+            ts: ctx.now,
+            data: {
+              withdrawalId,
+              code: RejectCode.ORDER_NOT_FOUND,
+              reason: `Pending withdrawal ${withdrawalId} not found in engine`,
+            },
+          });
+        } else {
           const bal = state.balanceManager.get(pw.userId, pw.asset);
           events.push({
             engineSeq: ctx.engineSeq.toString(),
@@ -408,8 +490,23 @@ export class Engine {
       case 'HALT_MARKET': {
         const symbol = String(command.payload.market ?? command.payload.symbol ?? '');
         const market = state.markets.get(symbol);
-        if (market) {
+        if (!market) {
+          events.push({
+            engineSeq: ctx.engineSeq.toString(),
+            commandId: command.commandId,
+            type: 'ORDER_REJECTED',
+            ts: ctx.now,
+            data: {
+              market: symbol,
+              code: RejectCode.MARKET_NOT_ACTIVE,
+              reason: `Market ${symbol} is not registered in engine`,
+            },
+          });
+        } else {
           market.config.status = MarketStatus.HALTED;
+          if (command.payload.version !== undefined) {
+            market.config.version = Number(command.payload.version);
+          }
           events.push({
             engineSeq: ctx.engineSeq.toString(),
             commandId: command.commandId,
@@ -427,8 +524,23 @@ export class Engine {
       case 'RESUME_MARKET': {
         const symbol = String(command.payload.market ?? command.payload.symbol ?? '');
         const market = state.markets.get(symbol);
-        if (market) {
+        if (!market) {
+          events.push({
+            engineSeq: ctx.engineSeq.toString(),
+            commandId: command.commandId,
+            type: 'ORDER_REJECTED',
+            ts: ctx.now,
+            data: {
+              market: symbol,
+              code: RejectCode.MARKET_NOT_ACTIVE,
+              reason: `Market ${symbol} is not registered in engine`,
+            },
+          });
+        } else {
           market.config.status = MarketStatus.ACTIVE;
+          if (command.payload.version !== undefined) {
+            market.config.version = Number(command.payload.version);
+          }
           events.push({
             engineSeq: ctx.engineSeq.toString(),
             commandId: command.commandId,
@@ -451,23 +563,29 @@ export class Engine {
           quoteAsset: String(command.payload.quoteAsset ?? ''),
           tickSize: BigInt(String(command.payload.tickSize ?? '1000000')),
           lotSize: BigInt(String(command.payload.lotSize ?? '1000000')),
+          minQty: command.payload.minQty ? BigInt(String(command.payload.minQty)) : undefined,
+          maxQty: command.payload.maxQty ? BigInt(String(command.payload.maxQty)) : undefined,
           minNotional: BigInt(String(command.payload.minNotional ?? '1000000000')),
           makerFeeBps: Number(command.payload.makerFeeBps ?? 8),
           takerFeeBps: Number(command.payload.takerFeeBps ?? 10),
+          version: command.payload.version !== undefined ? Number(command.payload.version) : undefined,
           status: (command.payload.status as MarketStatus) ?? MarketStatus.ACTIVE,
         };
-        Engine.registerMarket(state, cfg);
+        const applied = Engine.registerMarket(state, cfg);
 
-        events.push({
-          engineSeq: ctx.engineSeq.toString(),
-          commandId: command.commandId,
-          type: 'MARKET_STATUS',
-          ts: ctx.now,
-          data: {
-            market: symbol,
-            status: cfg.status,
-          },
-        });
+        if (applied) {
+          events.push({
+            engineSeq: ctx.engineSeq.toString(),
+            commandId: command.commandId,
+            type: 'MARKET_STATUS',
+            ts: ctx.now,
+            data: {
+              market: symbol,
+              status: cfg.status,
+              version: cfg.version,
+            },
+          });
+        }
         break;
       }
 
@@ -557,6 +675,7 @@ export class Engine {
         }
 
         case 'DEPOSIT':
+        case 'ADMIN_CREDIT':
         case 'WITHDRAW_REQUEST':
         case 'WITHDRAW_COMPLETE':
         case 'WITHDRAW_REJECT': {

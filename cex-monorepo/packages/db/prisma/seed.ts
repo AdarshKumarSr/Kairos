@@ -26,13 +26,27 @@ export async function seedDatabase(client: PrismaClient = prisma): Promise<void>
 
   if (admin) {
     await client.user.update({ where: { id: admin.id }, data: { role: Role.ADMIN } });
-    return;
+  } else {
+    const passwordHash = await argon2.hash(password, { type: argon2.argon2id });
+    await client.user.create({
+      data: { email: 'admin@cex.local', passwordHash, role: Role.ADMIN },
+    });
   }
 
-  const passwordHash = await argon2.hash(password, { type: argon2.argon2id });
-  await client.user.create({
-    data: { email: 'admin@cex.local', passwordHash, role: Role.ADMIN },
-  });
+  // Optional ordinary test user bootstrap via SEED_USER_PASSWORD (never hardcoded)
+  const demoUserPassword = process.env.SEED_USER_PASSWORD;
+  if (demoUserPassword) {
+    const existingDemoUser = await client.user.findUnique({
+      where: { email: 'trader@cex.local' },
+      select: { id: true },
+    });
+    if (!existingDemoUser) {
+      const userHash = await argon2.hash(demoUserPassword, { type: argon2.argon2id });
+      await client.user.create({
+        data: { email: 'trader@cex.local', passwordHash: userHash, role: Role.USER },
+      });
+    }
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
